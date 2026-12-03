@@ -13,7 +13,7 @@ on:
         type: string
       ksu_setup_url:
         description: "URL setup.sh KernelSU/BakaSU"
-        default: "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh"
+        default: "https://raw.githubusercontent.com/manipvlator/KernelSU/refs/heads/main/kernel/setup.sh"
         type: string
       susfs_repo:
         description: "Repo SUSFS port kernel 4.9"
@@ -39,6 +39,7 @@ env:
   KBUILD_BUILD_HOST: jhTeam
   ARCH: arm64
   SUBARCH: arm64
+  # Clang 18 sengaja dipakai: clang 23 terbukti bootloop/crash di kernel 4.9 ini.
   LLVM_VER: "18"
   MK: "O=out LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
   KF: "-Wno-error -Wno-strict-prototypes -Wno-implicit-function-declaration -Wno-int-conversion -Wno-incompatible-pointer-types -Wno-incompatible-function-pointer-types -Wno-implicit-int -Wno-deprecated-non-prototype"
@@ -60,6 +61,7 @@ jobs:
           ref: ${{ inputs.kernel_branch }}
           path: kernel
           fetch-depth: 1
+          # Kalau repo kernel private: buat secret KERNEL_TOKEN (PAT dengan akses repo)
           token: ${{ secrets.KERNEL_TOKEN || github.token }}
 
       - name: Install dependencies + Clang
@@ -73,16 +75,21 @@ jobs:
           echo "/usr/lib/llvm-${LLVM_VER}/bin" >> "$GITHUB_PATH"
 
       - name: Clang version check
-        run: clang --version | head -1
+        run: clang --version | sed -n 1p
 
       - name: Fix Makefile & Wi-Fi driver untuk clang
         run: |
           cd kernel
+          # GitHub Actions memakai "bash -eo pipefail": grep yang tidak menemukan
+          # apa pun (exit 1) harus dibungkus "|| true" supaya step tidak gagal.
+
           # flag GCC yang ditolak clang (error checksyscalls.sh)
           sed -i '/cc-disable-warning, attribute-alias/d' Makefile
-          grep -rl "Wno-attribute-alias" . --exclude-dir=.git | xargs -r sed -i 's/-Wno-attribute-alias//g'
+          { grep -rl "Wno-attribute-alias" . --exclude-dir=.git || true; } \
+            | xargs -r sed -i 's/-Wno-attribute-alias//g'
+
           # qcacld punya -Werror sendiri yang mengalahkan -Wno-error
-          grep -rl "Werror" drivers/staging/qcacld-3.0 drivers/staging/qca-wifi-host-cmn 2>/dev/null \
+          { grep -rl "Werror" drivers/staging/qcacld-3.0 drivers/staging/qca-wifi-host-cmn 2>/dev/null || true; } \
             | xargs -r sed -i 's/-Werror//g'
 
       - name: Integrasi BakaSU
@@ -96,7 +103,7 @@ jobs:
           else
             curl -LSs "$KSU_SETUP_URL" | bash -s "$KSU_BRANCH"
           fi
-          ls drivers/kernelsu | head
+          ls drivers/kernelsu
 
       - name: Patch SUSFS (port kernel 4.9)
         env:
@@ -104,7 +111,7 @@ jobs:
         run: |
           cd kernel
           git clone --depth=1 "$SUSFS_REPO" ../susfs49
-          PATCH=$(find ../susfs49 -name "50_add_susfs_in_kernel-4.9.patch" | head -1)
+          PATCH=$(find ../susfs49 -name "50_add_susfs_in_kernel-4.9.patch" -print -quit)
           [ -n "$PATCH" ] || { echo "Patch SUSFS tidak ditemukan"; exit 1; }
 
           if grep -q susfs fs/stat.c; then
@@ -113,6 +120,7 @@ jobs:
             patch -p1 < "$PATCH"
           fi
 
+          # File baru (tidak dibawa oleh patch)
           find ../susfs49 -type f -name "*.c" \( -name "susfs*" -o -name "sus_su*" \) -not -path "*jni*" -exec cp -v {} fs/ \;
           find ../susfs49 -type f -name "*.h" \( -name "susfs*" -o -name "sus_su*" \) -not -path "*jni*" -exec cp -v {} include/linux/ \;
 
@@ -127,7 +135,7 @@ jobs:
             exit 1
           fi
 
-      - name: Patch bakasu susfs 2.3.0
+      - name: Tambalan kompatibilitas BakaSU x SUSFS v2.3.0
         run: |
           cd kernel
 
@@ -140,8 +148,10 @@ jobs:
             perl -0pi -e 's/[ \t]*case CMD_SUSFS_SET_PRIORITY_UID_FILTER:\s*\{.*?\n[ \t]*\}\n//s' \
               drivers/kernelsu/supercall/dispatch.c
           fi
-          ! grep -n "UID_FILTER: {" drivers/kernelsu/supercall/dispatch.c || {
-            echo "Case UID_FILTER masih ada, cek dispatch.c"; exit 1; }
+          if grep -n "UID_FILTER: {" drivers/kernelsu/supercall/dispatch.c; then
+            echo "Case UID_FILTER masih ada, cek dispatch.c"
+            exit 1
+          fi
 
           # 2) Deklarasi simbol AVC spoofing untuk avc.c
           if grep -q "susfs_is_avc_log_spoofing_enabled" security/selinux/avc.c \
@@ -206,7 +216,6 @@ jobs:
       - name: Build kernel
         run: |
           cd kernel
-          set -o pipefail
           make $MK ${DEFCONFIG}
           # headers_install harus serial, kalau paralel bentrok (cam_lrme.h.sed)
           make $MK KCFLAGS="$KF" headers_install 2>&1 | tail -3
@@ -217,7 +226,8 @@ jobs:
           cd kernel
           ls -lh out/arch/arm64/boot/
           test -f out/arch/arm64/boot/Image.gz-dtb
-          strings out/arch/arm64/boot/Image | grep "Linux version" | head -1
+          # grep -m1 menutup pipe lebih awal (SIGPIPE ke strings), jadi || true
+          strings out/arch/arm64/boot/Image | grep -m1 "Linux version" || true
           grep -E "CONFIG_KSU|ZRAM_LZ4|LOCALVERSION" out/.config
 
       - name: Pack AnyKernel3
