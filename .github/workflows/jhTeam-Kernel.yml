@@ -1,0 +1,262 @@
+name: Build jhTeam-Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_branch:
+        description: "Branch kernel tree"
+        default: "13-jhteam"
+        type: string
+      ksu_branch:
+        description: "Branch/tag/commit BakaSU (isi SHA commit kalau mau terkunci)"
+        default: "main"
+        type: string
+      ksu_setup_url:
+        description: "URL setup.sh KernelSU/BakaSU"
+        default: "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh"
+        type: string
+      susfs_repo:
+        description: "Repo SUSFS port kernel 4.9"
+        default: "https://github.com/wxx9248/susfs4ksu"
+        type: string
+      ak3_repo:
+        description: "Repo template AnyKernel3 (boleh diganti template punyamu)"
+        default: "https://github.com/osm0sis/AnyKernel3"
+        type: string
+      release:
+        description: "Upload juga ke GitHub Release"
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  KERNEL_REPO: ganendra4u/android_kernel_sony_sdm845
+  DEFCONFIG: tama_apollo_dcm_defconfig
+  KERNEL_NAME: jhTeam-Kernel
+  KBUILD_BUILD_USER: ganendra4ever
+  KBUILD_BUILD_HOST: jhTeam
+  ARCH: arm64
+  SUBARCH: arm64
+  LLVM_VER: "18"
+  MK: "O=out LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
+  KF: "-Wno-error -Wno-strict-prototypes -Wno-implicit-function-declaration -Wno-int-conversion -Wno-incompatible-pointer-types -Wno-incompatible-function-pointer-types -Wno-implicit-int -Wno-deprecated-non-prototype"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout kernel tree
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.KERNEL_REPO }}
+          ref: ${{ inputs.kernel_branch }}
+          path: kernel
+          fetch-depth: 1
+          token: ${{ secrets.KERNEL_TOKEN || github.token }}
+
+      - name: Install dependencies + Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git make bc bison flex libssl-dev libelf-dev python3 perl cpio zip unzip \
+            lz4 zstd curl jq xz-utils patch \
+            clang-${LLVM_VER} lld-${LLVM_VER} llvm-${LLVM_VER} \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+          echo "/usr/lib/llvm-${LLVM_VER}/bin" >> "$GITHUB_PATH"
+
+      - name: Clang version check
+        run: clang --version | head -1
+
+      - name: Fix Makefile & Wi-Fi driver untuk clang
+        run: |
+          cd kernel
+          # flag GCC yang ditolak clang (error checksyscalls.sh)
+          sed -i '/cc-disable-warning, attribute-alias/d' Makefile
+          grep -rl "Wno-attribute-alias" . --exclude-dir=.git | xargs -r sed -i 's/-Wno-attribute-alias//g'
+          # qcacld punya -Werror sendiri yang mengalahkan -Wno-error
+          grep -rl "Werror" drivers/staging/qcacld-3.0 drivers/staging/qca-wifi-host-cmn 2>/dev/null \
+            | xargs -r sed -i 's/-Werror//g'
+
+      - name: Integrasi BakaSU
+        env:
+          KSU_SETUP_URL: ${{ inputs.ksu_setup_url }}
+          KSU_BRANCH: ${{ inputs.ksu_branch }}
+        run: |
+          cd kernel
+          if [ -e drivers/kernelsu ]; then
+            echo "drivers/kernelsu sudah ada di tree, setup dilewati."
+          else
+            curl -LSs "$KSU_SETUP_URL" | bash -s "$KSU_BRANCH"
+          fi
+          ls drivers/kernelsu | head
+
+      - name: Patch SUSFS (port kernel 4.9)
+        env:
+          SUSFS_REPO: ${{ inputs.susfs_repo }}
+        run: |
+          cd kernel
+          git clone --depth=1 "$SUSFS_REPO" ../susfs49
+          PATCH=$(find ../susfs49 -name "50_add_susfs_in_kernel-4.9.patch" | head -1)
+          [ -n "$PATCH" ] || { echo "Patch SUSFS tidak ditemukan"; exit 1; }
+
+          if grep -q susfs fs/stat.c; then
+            echo "Hook SUSFS sudah ada di tree, patch dilewati."
+          else
+            patch -p1 < "$PATCH"
+          fi
+
+          find ../susfs49 -type f -name "*.c" \( -name "susfs*" -o -name "sus_su*" \) -not -path "*jni*" -exec cp -v {} fs/ \;
+          find ../susfs49 -type f -name "*.h" \( -name "susfs*" -o -name "sus_su*" \) -not -path "*jni*" -exec cp -v {} include/linux/ \;
+
+          test -f fs/susfs.c
+          test -f include/linux/susfs.h
+          test -f include/linux/susfs_def.h
+          grep -n "SUSFS_VERSION" include/linux/susfs.h
+
+          if [ -n "$(find . -name '*.rej' -not -path './.git/*')" ]; then
+            echo "Ada hunk patch yang gagal:"
+            find . -name '*.rej' -not -path './.git/*'
+            exit 1
+          fi
+
+      - name: Patch bakasu susfs 2.3.0
+        run: |
+          cd kernel
+
+          # 1) BakaSU memanggil 2 perintah SUSFS yang belum ada di v2.3.0
+          if ! grep -q "CMD_SUSFS_SET_SUS_PATH_UID_FILTER" include/linux/susfs_def.h; then
+            perl -0pi -e 's/[ \t]*case CMD_SUSFS_SET_SUS_PATH_UID_FILTER:\s*\{.*?\n[ \t]*\}\n//s' \
+              drivers/kernelsu/supercall/dispatch.c
+          fi
+          if ! grep -q "CMD_SUSFS_SET_PRIORITY_UID_FILTER" include/linux/susfs_def.h; then
+            perl -0pi -e 's/[ \t]*case CMD_SUSFS_SET_PRIORITY_UID_FILTER:\s*\{.*?\n[ \t]*\}\n//s' \
+              drivers/kernelsu/supercall/dispatch.c
+          fi
+          ! grep -n "UID_FILTER: {" drivers/kernelsu/supercall/dispatch.c || {
+            echo "Case UID_FILTER masih ada, cek dispatch.c"; exit 1; }
+
+          # 2) Deklarasi simbol AVC spoofing untuk avc.c
+          if grep -q "susfs_is_avc_log_spoofing_enabled" security/selinux/avc.c \
+             && ! grep -q "DECLARE_STATIC_KEY_FALSE(susfs_is_avc_log_spoofing_enabled)" security/selinux/avc.c; then
+            perl -0pi -e 's/^static void avc_dump_query/#ifdef CONFIG_KSU_SUSFS\n#include <linux\/jump_label.h>\nDECLARE_STATIC_KEY_FALSE(susfs_is_avc_log_spoofing_enabled);\nextern u32 susfs_ksu_sid;\nextern u32 susfs_priv_app_sid;\n#endif\n\nstatic void avc_dump_query/m' \
+              security/selinux/avc.c
+          fi
+
+          # 3) Stub fungsi SUSFS baru yang dirujuk BakaSU (no-op)
+          if ! grep -q "susfs_parse_priority_app_strings" fs/susfs.c; then
+            cat >> fs/susfs.c <<'EOF'
+
+          /* jhTeam compat stub: fitur SUSFS baru, tidak ada di v2.3.0 */
+          void susfs_parse_priority_app_strings(void)
+          {
+          }
+          EOF
+          fi
+          if ! grep -q "susfs_parse_sus_path_app_strings" fs/susfs.c; then
+            cat >> fs/susfs.c <<'EOF'
+
+          /* jhTeam compat stub */
+          void susfs_parse_sus_path_app_strings(void)
+          {
+          }
+          EOF
+          fi
+          if ! grep -q "susfs_add_sus_avd_allowed_by_type" fs/susfs.c; then
+            cat >> fs/susfs.c <<'EOF'
+
+          /* jhTeam compat stub */
+          int susfs_add_sus_avd_allowed_by_type(u32 s_type, u32 t_type, u32 c_type, u32 orig_avd_allowed)
+          {
+                  return 0;
+          }
+          EOF
+          fi
+
+      - name: Atur defconfig (KSU, SUSFS, nama kernel, zram LZ4)
+        run: |
+          cd kernel
+          D=arch/arm64/configs/${DEFCONFIG}
+          test -f "$D"
+          sed -i -e '/CONFIG_KSU/d' \
+                 -e '/CONFIG_KPROBES/d' \
+                 -e '/CONFIG_LOCALVERSION/d' \
+                 -e '/CONFIG_ZRAM_LZ4_COMPRESS/d' \
+                 -e '/CONFIG_CRYPTO_LZ4=/d' "$D"
+          cat >> "$D" <<EOF
+          CONFIG_KSU=y
+          CONFIG_KSU_SUSFS=y
+          # CONFIG_KPROBES is not set
+          CONFIG_LOCALVERSION="-${KERNEL_NAME}"
+          # CONFIG_LOCALVERSION_AUTO is not set
+          CONFIG_CRYPTO_LZ4=y
+          CONFIG_ZRAM_LZ4_COMPRESS=y
+          EOF
+          # LZ4 jadi default zram dari kernel
+          sed -i 's/default_compressor = "lzo"/default_compressor = "lz4"/' drivers/block/zram/zram_drv.c
+          tail -8 "$D"
+
+      - name: Build kernel
+        run: |
+          cd kernel
+          set -o pipefail
+          make $MK ${DEFCONFIG}
+          # headers_install harus serial, kalau paralel bentrok (cam_lrme.h.sed)
+          make $MK KCFLAGS="$KF" headers_install 2>&1 | tail -3
+          make -j"$(nproc)" $MK KCFLAGS="$KF" 2>&1 | tee ../build.log
+
+      - name: Verifikasi hasil build
+        run: |
+          cd kernel
+          ls -lh out/arch/arm64/boot/
+          test -f out/arch/arm64/boot/Image.gz-dtb
+          strings out/arch/arm64/boot/Image | grep "Linux version" | head -1
+          grep -E "CONFIG_KSU|ZRAM_LZ4|LOCALVERSION" out/.config
+
+      - name: Pack AnyKernel3
+        id: pack
+        env:
+          AK3_REPO: ${{ inputs.ak3_repo }}
+        run: |
+          git clone --depth=1 "$AK3_REPO" AK3
+          cp kernel/out/arch/arm64/boot/Image.gz-dtb AK3/
+          cd AK3
+          sed -i -e "s|^kernel.string=.*|kernel.string=${KERNEL_NAME} by ${KBUILD_BUILD_USER}|" \
+                 -e 's|^do.devicecheck=.*|do.devicecheck=0|' \
+                 -e 's|^do.modules=.*|do.modules=0|' \
+                 -e 's|^block=.*|block=boot;|' \
+                 -e 's|^is_slot_device=.*|is_slot_device=auto;|' anykernel.sh
+          SHA=$(git -C ../kernel rev-parse --short HEAD)
+          ZIP="${KERNEL_NAME}-apollo-$(date +%Y%m%d)-${SHA}.zip"
+          zip -r9 "../${ZIP}" * -x .git README.md '*placeholder'
+          echo "zip=${ZIP}" >> "$GITHUB_OUTPUT"
+          ls -lh "../${ZIP}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.zip }}
+          path: ${{ steps.pack.outputs.zip }}
+
+      - name: Upload build log (kalau gagal)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+
+      - name: GitHub Release
+        if: ${{ inputs.release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: jhteam-${{ github.run_number }}
+          name: ${{ env.KERNEL_NAME }} #${{ github.run_number }}
+          files: ${{ steps.pack.outputs.zip }}
