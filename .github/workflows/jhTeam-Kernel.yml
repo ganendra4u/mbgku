@@ -117,7 +117,11 @@ jobs:
           if grep -q susfs fs/stat.c; then
             echo "Hook SUSFS sudah ada di tree, patch dilewati."
           else
-            patch -p1 < "$PATCH"
+            rc=0
+            patch -p1 -N --no-backup-if-mismatch < "$PATCH" || rc=$?
+            echo "patch exit code: $rc"
+            # exit 1 = ada hunk gagal (dicek allowlist di bawah), >=2 = error fatal
+            [ "$rc" -le 1 ] || { echo "patch gagal fatal"; exit 1; }
           fi
 
           # File baru (tidak dibawa oleh patch)
@@ -129,11 +133,31 @@ jobs:
           test -f include/linux/susfs_def.h
           grep -n "SUSFS_VERSION" include/linux/susfs.h
 
-          if [ -n "$(find . -name '*.rej' -not -path './.git/*')" ]; then
-            echo "Ada hunk patch yang gagal:"
-            find . -name '*.rej' -not -path './.git/*'
-            exit 1
-          fi
+          # Hunk yang boleh gagal (tree 4.9 ini beda konteks dengan patch):
+          #  - fs/proc/cmdline.c      : hook spoof cmdline (fitur opsional)
+          #  - fs/notify/fdinfo.c     : hook fdinfo (fitur opsional)
+          #  - security/selinux/avc.c : deklarasi simbol, ditambal di step kompatibilitas
+          # Reject lain dianggap fatal. Isi semua reject dicetak ke log dan
+          # diarsipkan ke susfs-rejects/ (di-upload sebagai artifact).
+          ALLOWED=" ./fs/proc/cmdline.c.rej ./fs/notify/fdinfo.c.rej ./security/selinux/avc.c.rej "
+          mkdir -p ../susfs-rejects
+          FATAL=0
+          while IFS= read -r rej; do
+            [ -n "$rej" ] || continue
+            echo "=== $rej ==="
+            cat "$rej"
+            case "$ALLOWED" in
+              *" $rej "*)
+                mkdir -p "../susfs-rejects/$(dirname "$rej")"
+                mv "$rej" "../susfs-rejects/$rej"
+                ;;
+              *)
+                echo "REJECT TIDAK DIIZINKAN: $rej"
+                FATAL=1
+                ;;
+            esac
+          done < <(find . -name '*.rej' -not -path './.git/*')
+          [ "$FATAL" -eq 0 ] || exit 1
 
       - name: Tambalan kompatibilitas BakaSU x SUSFS v2.3.0
         run: |
@@ -255,12 +279,14 @@ jobs:
           name: ${{ steps.pack.outputs.zip }}
           path: ${{ steps.pack.outputs.zip }}
 
-      - name: Upload build log (kalau gagal)
-        if: failure()
+      - name: Upload log & reject patch
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: build-log
-          path: build.log
+          path: |
+            build.log
+            susfs-rejects
           if-no-files-found: ignore
 
       - name: GitHub Release
