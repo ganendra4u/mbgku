@@ -1,0 +1,704 @@
+name: Build Bypass Charging APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/build-apk.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Generate Android application
+        shell: bash
+        run: |
+          bypass_project_dir="generated-app"
+
+          mkdir -p "$bypass_project_dir/app/src/main/java/com/jhteam/bypasscharging/shell"
+          mkdir -p "$bypass_project_dir/app/src/main/res/drawable"
+          mkdir -p "$bypass_project_dir/app/src/main/res/values"
+
+          cat > "$bypass_project_dir/settings.gradle" <<'GRADLE'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+
+          rootProject.name = 'BypassCharging'
+          include ':app'
+          GRADLE
+
+          cat > "$bypass_project_dir/build.gradle" <<'GRADLE'
+          plugins {
+              id 'com.android.application' version '8.7.3' apply false
+          }
+          GRADLE
+
+          cat > "$bypass_project_dir/gradle.properties" <<'PROPERTIES'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=false
+          PROPERTIES
+
+          cat > "$bypass_project_dir/app/build.gradle" <<'GRADLE'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.jhteam.bypasscharging.shell'
+              compileSdk 35
+
+              defaultConfig {
+                  applicationId 'com.jhteam.bypasscharging.shell'
+                  minSdk 26
+                  targetSdk 35
+                  versionCode 1
+                  versionName '1.0'
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          GRADLE
+
+          cat > "$bypass_project_dir/app/src/main/AndroidManifest.xml" <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:allowBackup="false"
+                  android:icon="@drawable/ic_launcher"
+                  android:roundIcon="@drawable/ic_launcher"
+                  android:label="@string/app_name"
+                  android:supportsRtl="true"
+                  android:theme="@style/AppTheme">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTop">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".BypassTileService"
+                      android:exported="true"
+                      android:icon="@drawable/ic_tile"
+                      android:label="@string/app_name"
+                      android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+                      <intent-filter>
+                          <action android:name="android.service.quicksettings.action.QS_TILE" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                          android:value="true" />
+                  </service>
+
+              </application>
+          </manifest>
+          XML
+
+          cat > "$bypass_project_dir/app/src/main/res/values/app.xml" <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">Bypass Charging</string>
+
+              <style name="AppTheme" parent="android:style/Theme.Material.NoActionBar">
+                  <item name="android:fontFamily">sans</item>
+                  <item name="android:colorAccent">#60A5FA</item>
+                  <item name="android:windowBackground">#0F172A</item>
+                  <item name="android:statusBarColor">#0F172A</item>
+                  <item name="android:navigationBarColor">#0F172A</item>
+                  <item name="android:windowLightStatusBar">false</item>
+                  <item name="android:windowLightNavigationBar">false</item>
+              </style>
+          </resources>
+          XML
+
+          cat > "$bypass_project_dir/app/src/main/res/drawable/ic_tile.xml" <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp"
+              android:height="24dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <group
+                  android:translateX="-0.6"
+                  android:translateY="1.2">
+                  <path
+                      android:fillColor="#00000000"
+                      android:strokeColor="#FFFFFFFF"
+                      android:strokeWidth="1.5"
+                      android:strokeLineCap="round"
+                      android:strokeLineJoin="round"
+                      android:pathData="M4,8.5 H12.5 Q14.5,8.5 14.5,10.5 V16 Q14.5,18 12.5,18 H4 Q2,18 2,16 V10.5 Q2,8.5 4,8.5 Z" />
+                  <path
+                      android:fillColor="#00000000"
+                      android:strokeColor="#FFFFFFFF"
+                      android:strokeWidth="1.3"
+                      android:strokeLineCap="round"
+                      android:strokeLineJoin="round"
+                      android:pathData="M14.5,11 H16.5 V15.5 H14.5 M4.8,11 V15.5 M7.2,11 V15.5 M9.6,11 V15.5 M12,11 V15.5" />
+                  <path
+                      android:fillColor="#00000000"
+                      android:strokeColor="#FFFFFFFF"
+                      android:strokeWidth="1.4"
+                      android:strokeLineCap="round"
+                      android:strokeLineJoin="round"
+                      android:pathData="M3,7 V5 Q3,3.5 4.5,3.5 H16.8 Q18.3,3.5 18.3,5 V9.8 Q18.3,11.2 19.7,11.2 H20" />
+                  <path
+                      android:fillColor="#FFFFFFFF"
+                      android:pathData="M20,9.4 H22 V13 H20 Z M22,9.8 H23.2 V10.8 H22 Z M22,11.7 H23.2 V12.7 H22 Z" />
+              </group>
+          </vector>
+          XML
+
+          cat > "$bypass_project_dir/app/src/main/res/drawable/ic_launcher.xml" <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+              <item>
+                  <shape android:shape="oval">
+                      <solid android:color="#2563EB" />
+                      <size android:width="48dp" android:height="48dp" />
+                  </shape>
+              </item>
+              <item
+                  android:width="32dp"
+                  android:height="32dp"
+                  android:gravity="center"
+                  android:drawable="@drawable/ic_tile" />
+          </layer-list>
+          XML
+
+          cat > "$bypass_project_dir/app/src/main/java/com/jhteam/bypasscharging/shell/RootControl.java" <<'JAVA'
+          package com.jhteam.bypasscharging.shell;
+
+          import android.content.Context;
+          import java.io.BufferedReader;
+          import java.io.IOException;
+          import java.io.InputStreamReader;
+          import java.nio.charset.StandardCharsets;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+          import java.util.concurrent.TimeUnit;
+
+          final class RootControl {
+              static final ExecutorService IO = Executors.newSingleThreadExecutor();
+
+              static final class Result {
+                  final boolean ok;
+                  final boolean root;
+                  final Integer value;
+                  final String message;
+
+                  Result(boolean ok, boolean root, Integer value, String message) {
+                      this.ok = ok;
+                      this.root = root;
+                      this.value = value;
+                      this.message = message;
+                  }
+              }
+
+              static boolean wasGranted(Context context) {
+                  return context.getSharedPreferences("root", Context.MODE_PRIVATE)
+                          .getBoolean("granted", false);
+              }
+
+              static Result run(Context context, boolean toggle) {
+                  Result result = execute(toggle);
+                  context.getSharedPreferences("root", Context.MODE_PRIVATE)
+                          .edit()
+                          .putBoolean("granted", result.root)
+                          .apply();
+                  return result;
+              }
+
+              private static Result execute(boolean toggle) {
+                  String script = """
+                          if [ "$(id -u)" != "0" ]; then
+                              echo BC_ROOT_DENIED
+                              exit 10
+                          fi
+                          echo BC_ROOT_OK
+                          P=/sys/class/power_supply/battery/input_suspend
+                          [ -r "$P" ] || {
+                              echo BC_NO_NODE
+                              exit 11
+                          }
+                          target=-1
+                          write_failed=0
+                          """ + (toggle ? """
+                          before=$(cat "$P") || exit 12
+                          case "$before" in
+                              ''|*[!0-9]*)
+                                  echo BC_BAD_VALUE
+                                  exit 13
+                                  ;;
+                          esac
+                          if [ "$before" -eq 0 ]; then
+                              target=2
+                              echo 2 > /sys/class/power_supply/battery/input_suspend || write_failed=1
+                          else
+                              target=0
+                              echo 0 > /sys/class/power_supply/battery/input_suspend || write_failed=1
+                          fi
+                          """ : "") + """
+                          value=$(cat "$P") || exit 14
+                          case "$value" in
+                              ''|*[!0-9]*)
+                                  echo BC_BAD_VALUE
+                                  exit 13
+                                  ;;
+                          esac
+                          echo "BC_VALUE=$value"
+                          [ "$write_failed" -eq 0 ] || {
+                              echo BC_WRITE_ERROR
+                              exit 15
+                          }
+                          if [ "$target" -eq 0 ] && [ "$value" -ne 0 ]; then
+                              echo BC_VERIFY_ERROR
+                              exit 16
+                          fi
+                          if [ "$target" -eq 2 ] && [ "$value" -eq 0 ]; then
+                              echo BC_VERIFY_ERROR
+                              exit 16
+                          fi
+                          exit 0
+                          """;
+
+                  Process process = null;
+                  try {
+                      process = new ProcessBuilder("su", "-c", script)
+                              .redirectErrorStream(true)
+                              .start();
+                      process.getOutputStream().close();
+
+                      if (!process.waitFor(60, TimeUnit.SECONDS)) {
+                          process.destroyForcibly();
+                          return new Result(false, false, null,
+                                  "Permintaan root melewati 60 detik. Coba lagi.");
+                      }
+
+                      StringBuilder output = new StringBuilder();
+                      try (BufferedReader reader = new BufferedReader(
+                              new InputStreamReader(process.getInputStream(),
+                                      StandardCharsets.UTF_8))) {
+                          String line;
+                          while ((line = reader.readLine()) != null) {
+                              output.append(line).append('\n');
+                          }
+                      }
+
+                      String text = output.toString();
+                      boolean root = false;
+                      Integer value = null;
+
+                      for (String line : text.split("\\r?\\n")) {
+                          line = line.trim();
+                          if (line.equals("BC_ROOT_OK")) {
+                              root = true;
+                          }
+                          if (line.startsWith("BC_VALUE=")) {
+                              try {
+                                  value = Integer.valueOf(
+                                          line.substring("BC_VALUE=".length()));
+                              } catch (NumberFormatException ignored) {
+                                  value = null;
+                              }
+                          }
+                      }
+
+                      boolean ok = process.exitValue() == 0 && root && value != null;
+                      String message;
+
+                      if (ok) {
+                          message = value == 0 ? "Nonaktif" : "Aktif";
+                      } else if (!root) {
+                          message = "Akses root ditolak atau belum diberikan.";
+                      } else if (text.contains("BC_NO_NODE")) {
+                          message = "Node input_suspend tidak tersedia atau tidak bisa dibaca.";
+                      } else if (text.contains("BC_WRITE_ERROR")) {
+                          message = "Kernel menolak perintah tulis.";
+                      } else if (text.contains("BC_VERIFY_ERROR")) {
+                          message = "Nilai perangkat tidak sesuai setelah perintah.";
+                      } else if (text.contains("BC_BAD_VALUE")) {
+                          message = "Format nilai input_suspend tidak didukung.";
+                      } else {
+                          message = "Gagal membaca status input_suspend.";
+                      }
+
+                      return new Result(ok, root, value, message);
+                  } catch (IOException exception) {
+                      return new Result(false, false, null,
+                              "Perintah su tidak tersedia. Periksa root perangkat.");
+                  } catch (InterruptedException exception) {
+                      Thread.currentThread().interrupt();
+                      return new Result(false, false, null, "Pemeriksaan dibatalkan.");
+                  } finally {
+                      if (process != null) {
+                          process.destroy();
+                      }
+                  }
+              }
+          }
+          JAVA
+
+          cat > "$bypass_project_dir/app/src/main/java/com/jhteam/bypasscharging/shell/MainActivity.java" <<'JAVA'
+          package com.jhteam.bypasscharging.shell;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.app.StatusBarManager;
+          import android.content.ComponentName;
+          import android.content.Intent;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.Icon;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.service.quicksettings.TileService;
+          import android.view.ViewGroup;
+          import android.view.WindowInsets;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          public final class MainActivity extends Activity {
+              private TextView status;
+              private Button rootButton;
+              private boolean busy;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  ScrollView scroll = new ScrollView(this);
+                  if (Build.VERSION.SDK_INT >= 30) {
+                      getWindow().setDecorFitsSystemWindows(false);
+                      scroll.setOnApplyWindowInsetsListener((view, insets) -> {
+                          android.graphics.Insets bars = insets.getInsets(
+                                  WindowInsets.Type.systemBars()
+                                          | WindowInsets.Type.displayCutout());
+                          view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+                          return insets;
+                      });
+                  }
+
+                  LinearLayout content = new LinearLayout(this);
+                  content.setOrientation(LinearLayout.VERTICAL);
+                  content.setPadding(dp(24), dp(28), dp(24), dp(28));
+                  scroll.addView(content);
+
+                  TextView title = text(content, getString(R.string.app_name), 28);
+                  title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+
+                  text(content,
+                          "Izinkan akses root, lalu tambahkan tile ke Quick Settings.\n"
+                                  + "Aktif: kirim 2. Nonaktif: kirim 0.", 16);
+
+                  status = text(content, "Memeriksa akses root…", 18);
+                  status.setTextIsSelectable(true);
+
+                  rootButton = button(content, "Periksa akses root", this::checkRoot);
+                  button(content, "Tambahkan ke Quick Settings", this::addTile);
+
+                  setContentView(scroll);
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  checkRoot();
+              }
+
+              @Override
+              protected void onNewIntent(Intent intent) {
+                  super.onNewIntent(intent);
+                  setIntent(intent);
+                  checkRoot();
+              }
+
+              private void checkRoot() {
+                  if (busy) return;
+                  busy = true;
+                  rootButton.setEnabled(false);
+                  status.setText("Memeriksa akses root…");
+
+                  RootControl.IO.execute(() -> {
+                      RootControl.Result result = RootControl.run(
+                              getApplicationContext(), false);
+
+                      runOnUiThread(() -> {
+                          if (isFinishing() || isDestroyed()) return;
+                          busy = false;
+                          rootButton.setEnabled(true);
+
+                          status.setText("Root: "
+                                  + (result.root ? "diizinkan" : "belum diizinkan")
+                                  + "\n" + result.message
+                                  + (result.value == null ? ""
+                                  : "\nNilai input_suspend: " + result.value));
+
+                          status.setTextColor(result.ok ? 0xFF86EFAC : 0xFFFBBF24);
+
+                          TileService.requestListeningState(
+                                  getApplicationContext(),
+                                  new ComponentName(MainActivity.this,
+                                          BypassTileService.class));
+                      });
+                  });
+              }
+
+              private void addTile() {
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      StatusBarManager manager = getSystemService(StatusBarManager.class);
+                      if (manager != null) {
+                          try {
+                              manager.requestAddTileService(
+                                      new ComponentName(this, BypassTileService.class),
+                                      getString(R.string.app_name),
+                                      Icon.createWithResource(this, R.drawable.ic_tile),
+                                      getMainExecutor(),
+                                      result -> {
+                                          if (result ==
+                                                  StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED
+                                                  || result ==
+                                                  StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED) {
+                                              Toast.makeText(this,
+                                                      "Tile tersedia di Quick Settings.",
+                                                      Toast.LENGTH_LONG).show();
+                                          } else {
+                                              showManualSteps();
+                                          }
+                                      });
+                              return;
+                          } catch (RuntimeException ignored) {
+                              // Use the manual editor when the system request fails.
+                          }
+                      }
+                  }
+                  showManualSteps();
+              }
+
+              private void showManualSteps() {
+                  if (isFinishing() || isDestroyed()) return;
+                  new AlertDialog.Builder(this)
+                          .setTitle("Tambahkan tile")
+                          .setMessage("1. Tarik panel Quick Settings sampai penuh.\n"
+                                  + "2. Ketuk Edit atau ikon pensil.\n"
+                                  + "3. Seret Bypass Charging ke tile aktif.\n"
+                                  + "4. Ketuk tile untuk mengubah status.")
+                          .setPositiveButton("Mengerti", null)
+                          .show();
+              }
+
+              private TextView text(LinearLayout parent, String value, int size) {
+                  TextView view = new TextView(this);
+                  view.setText(value);
+                  view.setTextSize(size);
+                  view.setTextColor(0xFFE2E8F0);
+                  LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT);
+                  params.bottomMargin = dp(20);
+                  parent.addView(view, params);
+                  return view;
+              }
+
+              private Button button(LinearLayout parent, String label, Runnable action) {
+                  Button view = new Button(this);
+                  view.setText(label);
+                  view.setAllCaps(false);
+                  view.setOnClickListener(clicked -> action.run());
+                  parent.addView(view, new LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT));
+                  return view;
+              }
+
+              private int dp(int value) {
+                  return Math.round(value * getResources().getDisplayMetrics().density);
+              }
+          }
+          JAVA
+
+          cat > "$bypass_project_dir/app/src/main/java/com/jhteam/bypasscharging/shell/BypassTileService.java" <<'JAVA'
+          package com.jhteam.bypasscharging.shell;
+
+          import android.app.PendingIntent;
+          import android.content.Intent;
+          import android.graphics.drawable.Icon;
+          import android.os.Build;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.service.quicksettings.Tile;
+          import android.service.quicksettings.TileService;
+          import android.widget.Toast;
+
+          public final class BypassTileService extends TileService {
+              private final Handler main = new Handler(Looper.getMainLooper());
+              private boolean busy;
+              private boolean destroyed;
+
+              @Override
+              public void onStartListening() {
+                  super.onStartListening();
+                  if (busy) return;
+
+                  if (RootControl.wasGranted(this)) {
+                      operate(false);
+                  } else {
+                      draw(Tile.STATE_INACTIVE, "Ketuk untuk izin root");
+                  }
+              }
+
+              @Override
+              public void onClick() {
+                  super.onClick();
+                  if (busy) return;
+
+                  unlockAndRun(() -> {
+                      if (destroyed || busy) return;
+                      if (RootControl.wasGranted(this)) {
+                          operate(true);
+                      } else {
+                          openApp();
+                      }
+                  });
+              }
+
+              private void operate(boolean toggle) {
+                  if (busy) return;
+                  busy = true;
+                  draw(Tile.STATE_UNAVAILABLE, "Memproses…");
+
+                  RootControl.IO.execute(() -> {
+                      RootControl.Result result = RootControl.run(
+                              getApplicationContext(), toggle);
+
+                      main.post(() -> {
+                          busy = false;
+                          if (destroyed) return;
+
+                          if (result.value != null) {
+                              boolean active = result.value != 0;
+                              draw(active ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE,
+                                      result.ok ? (active ? "Aktif" : "Nonaktif")
+                                              : "Gagal; periksa aplikasi");
+                          } else {
+                              draw(result.root
+                                              ? Tile.STATE_UNAVAILABLE
+                                              : Tile.STATE_INACTIVE,
+                                      result.root ? "Periksa aplikasi"
+                                              : "Ketuk untuk izin root");
+                          }
+
+                          if (toggle && !result.ok) {
+                              Toast.makeText(getApplicationContext(),
+                                      result.message, Toast.LENGTH_LONG).show();
+                          }
+                      });
+                  });
+              }
+
+              private void draw(int state, String subtitle) {
+                  Tile tile = getQsTile();
+                  if (tile == null) return;
+
+                  tile.setIcon(Icon.createWithResource(this, R.drawable.ic_tile));
+                  tile.setLabel(getString(R.string.app_name));
+                  tile.setState(state);
+                  tile.setContentDescription(
+                          getString(R.string.app_name) + ". " + subtitle);
+
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      tile.setSubtitle(subtitle);
+                  }
+                  if (Build.VERSION.SDK_INT >= 30) {
+                      tile.setStateDescription(subtitle);
+                  }
+                  tile.updateTile();
+              }
+
+              @SuppressWarnings("deprecation")
+              private void openApp() {
+                  Intent intent = new Intent(this, MainActivity.class)
+                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                                  | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+
+                  if (Build.VERSION.SDK_INT >= 34) {
+                      PendingIntent pending = PendingIntent.getActivity(
+                              this, 0, intent,
+                              PendingIntent.FLAG_UPDATE_CURRENT
+                                      | PendingIntent.FLAG_IMMUTABLE);
+                      startActivityAndCollapse(pending);
+                  } else {
+                      startActivityAndCollapse(intent);
+                  }
+              }
+
+              @Override
+              public void onDestroy() {
+                  destroyed = true;
+                  super.onDestroy();
+              }
+          }
+          JAVA
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build APK
+        run: |
+          gradle -p generated-app --no-daemon --console=plain :app:assembleDebug
+          cp generated-app/app/build/outputs/apk/debug/app-debug.apk BypassCharging.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: BypassCharging-APK
+          path: BypassCharging.apk
+          if-no-files-found: error
