@@ -11,8 +11,8 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -24,11 +24,33 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Prepare Android SDK
+        shell: bash
+        run: |
+          bypass_sdk_dir="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          bypass_sdkmanager="$bypass_sdk_dir/cmdline-tools/latest/bin/sdkmanager"
 
-      - name: Install Android SDK packages
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+          if [[ ! -x "$bypass_sdkmanager" ]]; then
+            bypass_sdkmanager="$(command -v sdkmanager || true)"
+          fi
+
+          if [[ -z "$bypass_sdkmanager" || ! -x "$bypass_sdkmanager" ]]; then
+            echo "::error::sdkmanager tidak ditemukan pada runner."
+            exit 1
+          fi
+
+          # Ignore SIGPIPE from yes while preserving sdkmanager's exit status.
+          set +o pipefail
+          yes | "$bypass_sdkmanager" --sdk_root="$bypass_sdk_dir" --licenses > /dev/null
+          set -o pipefail
+
+          "$bypass_sdkmanager" --sdk_root="$bypass_sdk_dir" --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
+          printf 'ANDROID_HOME=%s\n' "$bypass_sdk_dir" >> "$GITHUB_ENV"
+          printf 'ANDROID_SDK_ROOT=%s\n' "$bypass_sdk_dir" >> "$GITHUB_ENV"
 
       - name: Generate Android application
         shell: bash
@@ -38,6 +60,8 @@ jobs:
           mkdir -p "$bypass_project_dir/app/src/main/java/com/jhteam/bypasscharging/shell"
           mkdir -p "$bypass_project_dir/app/src/main/res/drawable"
           mkdir -p "$bypass_project_dir/app/src/main/res/values"
+
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > "$bypass_project_dir/local.properties"
 
           cat > "$bypass_project_dir/settings.gradle" <<'GRADLE'
           pluginManagement {
@@ -79,6 +103,7 @@ jobs:
           android {
               namespace 'com.jhteam.bypasscharging.shell'
               compileSdk 35
+              buildToolsVersion '35.0.0'
 
               defaultConfig {
                   applicationId 'com.jhteam.bypasscharging.shell'
@@ -199,7 +224,9 @@ jobs:
               <item>
                   <shape android:shape="oval">
                       <solid android:color="#2563EB" />
-                      <size android:width="48dp" android:height="48dp" />
+                      <size
+                          android:width="48dp"
+                          android:height="48dp" />
                   </shape>
               </item>
               <item
@@ -335,9 +362,11 @@ jobs:
 
                       for (String line : text.split("\\r?\\n")) {
                           line = line.trim();
+
                           if (line.equals("BC_ROOT_OK")) {
                               root = true;
                           }
+
                           if (line.startsWith("BC_VALUE=")) {
                               try {
                                   value = Integer.valueOf(
@@ -348,7 +377,9 @@ jobs:
                           }
                       }
 
-                      boolean ok = process.exitValue() == 0 && root && value != null;
+                      boolean ok = process.exitValue() == 0
+                              && root
+                              && value != null;
                       String message;
 
                       if (ok) {
@@ -373,7 +404,8 @@ jobs:
                               "Perintah su tidak tersedia. Periksa root perangkat.");
                   } catch (InterruptedException exception) {
                       Thread.currentThread().interrupt();
-                      return new Result(false, false, null, "Pemeriksaan dibatalkan.");
+                      return new Result(false, false, null,
+                              "Pemeriksaan dibatalkan.");
                   } finally {
                       if (process != null) {
                           process.destroy();
@@ -414,13 +446,16 @@ jobs:
                   super.onCreate(savedInstanceState);
 
                   ScrollView scroll = new ScrollView(this);
+                  scroll.setFillViewport(true);
+
                   if (Build.VERSION.SDK_INT >= 30) {
                       getWindow().setDecorFitsSystemWindows(false);
                       scroll.setOnApplyWindowInsetsListener((view, insets) -> {
                           android.graphics.Insets bars = insets.getInsets(
                                   WindowInsets.Type.systemBars()
                                           | WindowInsets.Type.displayCutout());
-                          view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+                          view.setPadding(
+                                  bars.left, bars.top, bars.right, bars.bottom);
                           return insets;
                       });
                   }
@@ -430,7 +465,8 @@ jobs:
                   content.setPadding(dp(24), dp(28), dp(24), dp(28));
                   scroll.addView(content);
 
-                  TextView title = text(content, getString(R.string.app_name), 28);
+                  TextView title = text(
+                          content, getString(R.string.app_name), 28);
                   title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
 
                   text(content,
@@ -440,8 +476,10 @@ jobs:
                   status = text(content, "Memeriksa akses root…", 18);
                   status.setTextIsSelectable(true);
 
-                  rootButton = button(content, "Periksa akses root", this::checkRoot);
-                  button(content, "Tambahkan ke Quick Settings", this::addTile);
+                  rootButton = button(
+                          content, "Periksa akses root", this::checkRoot);
+                  button(content,
+                          "Tambahkan ke Quick Settings", this::addTile);
 
                   setContentView(scroll);
               }
@@ -461,6 +499,7 @@ jobs:
 
               private void checkRoot() {
                   if (busy) return;
+
                   busy = true;
                   rootButton.setEnabled(false);
                   status.setText("Memeriksa akses root…");
@@ -471,6 +510,7 @@ jobs:
 
                       runOnUiThread(() -> {
                           if (isFinishing() || isDestroyed()) return;
+
                           busy = false;
                           rootButton.setEnabled(true);
 
@@ -480,7 +520,8 @@ jobs:
                                   + (result.value == null ? ""
                                   : "\nNilai input_suspend: " + result.value));
 
-                          status.setTextColor(result.ok ? 0xFF86EFAC : 0xFFFBBF24);
+                          status.setTextColor(
+                                  result.ok ? 0xFF86EFAC : 0xFFFBBF24);
 
                           TileService.requestListeningState(
                                   getApplicationContext(),
@@ -492,13 +533,17 @@ jobs:
 
               private void addTile() {
                   if (Build.VERSION.SDK_INT >= 33) {
-                      StatusBarManager manager = getSystemService(StatusBarManager.class);
+                      StatusBarManager manager =
+                              getSystemService(StatusBarManager.class);
+
                       if (manager != null) {
                           try {
                               manager.requestAddTileService(
-                                      new ComponentName(this, BypassTileService.class),
+                                      new ComponentName(
+                                              this, BypassTileService.class),
                                       getString(R.string.app_name),
-                                      Icon.createWithResource(this, R.drawable.ic_tile),
+                                      Icon.createWithResource(
+                                              this, R.drawable.ic_tile),
                                       getMainExecutor(),
                                       result -> {
                                           if (result ==
@@ -514,15 +559,17 @@ jobs:
                                       });
                               return;
                           } catch (RuntimeException ignored) {
-                              // Use the manual editor when the system request fails.
+                              // Fall back to the manual Quick Settings editor.
                           }
                       }
                   }
+
                   showManualSteps();
               }
 
               private void showManualSteps() {
                   if (isFinishing() || isDestroyed()) return;
+
                   new AlertDialog.Builder(this)
                           .setTitle("Tambahkan tile")
                           .setMessage("1. Tarik panel Quick Settings sampai penuh.\n"
@@ -533,32 +580,40 @@ jobs:
                           .show();
               }
 
-              private TextView text(LinearLayout parent, String value, int size) {
+              private TextView text(
+                      LinearLayout parent, String value, int size) {
                   TextView view = new TextView(this);
                   view.setText(value);
                   view.setTextSize(size);
                   view.setTextColor(0xFFE2E8F0);
-                  LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                          ViewGroup.LayoutParams.MATCH_PARENT,
-                          ViewGroup.LayoutParams.WRAP_CONTENT);
+
+                  LinearLayout.LayoutParams params =
+                          new LinearLayout.LayoutParams(
+                                  ViewGroup.LayoutParams.MATCH_PARENT,
+                                  ViewGroup.LayoutParams.WRAP_CONTENT);
                   params.bottomMargin = dp(20);
                   parent.addView(view, params);
+
                   return view;
               }
 
-              private Button button(LinearLayout parent, String label, Runnable action) {
+              private Button button(
+                      LinearLayout parent, String label, Runnable action) {
                   Button view = new Button(this);
                   view.setText(label);
                   view.setAllCaps(false);
                   view.setOnClickListener(clicked -> action.run());
+
                   parent.addView(view, new LinearLayout.LayoutParams(
                           ViewGroup.LayoutParams.MATCH_PARENT,
                           ViewGroup.LayoutParams.WRAP_CONTENT));
+
                   return view;
               }
 
               private int dp(int value) {
-                  return Math.round(value * getResources().getDisplayMetrics().density);
+                  return Math.round(
+                          value * getResources().getDisplayMetrics().density);
               }
           }
           JAVA
@@ -577,7 +632,9 @@ jobs:
           import android.widget.Toast;
 
           public final class BypassTileService extends TileService {
-              private final Handler main = new Handler(Looper.getMainLooper());
+              private final Handler main =
+                      new Handler(Looper.getMainLooper());
+
               private boolean busy;
               private boolean destroyed;
 
@@ -600,6 +657,7 @@ jobs:
 
                   unlockAndRun(() -> {
                       if (destroyed || busy) return;
+
                       if (RootControl.wasGranted(this)) {
                           operate(true);
                       } else {
@@ -610,6 +668,7 @@ jobs:
 
               private void operate(boolean toggle) {
                   if (busy) return;
+
                   busy = true;
                   draw(Tile.STATE_UNAVAILABLE, "Memproses…");
 
@@ -623,20 +682,28 @@ jobs:
 
                           if (result.value != null) {
                               boolean active = result.value != 0;
-                              draw(active ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE,
-                                      result.ok ? (active ? "Aktif" : "Nonaktif")
+                              draw(
+                                      active
+                                              ? Tile.STATE_ACTIVE
+                                              : Tile.STATE_INACTIVE,
+                                      result.ok
+                                              ? (active ? "Aktif" : "Nonaktif")
                                               : "Gagal; periksa aplikasi");
                           } else {
-                              draw(result.root
+                              draw(
+                                      result.root
                                               ? Tile.STATE_UNAVAILABLE
                                               : Tile.STATE_INACTIVE,
-                                      result.root ? "Periksa aplikasi"
+                                      result.root
+                                              ? "Periksa aplikasi"
                                               : "Ketuk untuk izin root");
                           }
 
                           if (toggle && !result.ok) {
-                              Toast.makeText(getApplicationContext(),
-                                      result.message, Toast.LENGTH_LONG).show();
+                              Toast.makeText(
+                                      getApplicationContext(),
+                                      result.message,
+                                      Toast.LENGTH_LONG).show();
                           }
                       });
                   });
@@ -646,7 +713,8 @@ jobs:
                   Tile tile = getQsTile();
                   if (tile == null) return;
 
-                  tile.setIcon(Icon.createWithResource(this, R.drawable.ic_tile));
+                  tile.setIcon(Icon.createWithResource(
+                          this, R.drawable.ic_tile));
                   tile.setLabel(getString(R.string.app_name));
                   tile.setState(state);
                   tile.setContentDescription(
@@ -655,21 +723,26 @@ jobs:
                   if (Build.VERSION.SDK_INT >= 29) {
                       tile.setSubtitle(subtitle);
                   }
+
                   if (Build.VERSION.SDK_INT >= 30) {
                       tile.setStateDescription(subtitle);
                   }
+
                   tile.updateTile();
               }
 
               @SuppressWarnings("deprecation")
               private void openApp() {
                   Intent intent = new Intent(this, MainActivity.class)
-                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
-                                  | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                          .addFlags(
+                                  Intent.FLAG_ACTIVITY_NEW_TASK
+                                          | Intent.FLAG_ACTIVITY_CLEAR_TOP);
 
                   if (Build.VERSION.SDK_INT >= 34) {
                       PendingIntent pending = PendingIntent.getActivity(
-                              this, 0, intent,
+                              this,
+                              0,
+                              intent,
                               PendingIntent.FLAG_UPDATE_CURRENT
                                       | PendingIntent.FLAG_IMMUTABLE);
                       startActivityAndCollapse(pending);
@@ -686,12 +759,13 @@ jobs:
           }
           JAVA
 
-      - name: Set up Gradle
+      - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
 
-      - name: Build APK
+      - name: Build debug APK
+        shell: bash
         run: |
           gradle -p generated-app --no-daemon --console=plain :app:assembleDebug
           cp generated-app/app/build/outputs/apk/debug/app-debug.apk BypassCharging.apk
