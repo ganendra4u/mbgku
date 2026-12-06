@@ -202,6 +202,16 @@ jobs:
           make $MK KCFLAGS="$KF" headers_install 2>&1 | tail -3
           make -j"$(nproc)" $MK KCFLAGS="$KF" 2>&1 | tee ../build.log
 
+      - name: Ringkasan error build
+        if: failure()
+        run: |
+          echo "=== Baris error/penting dari build.log ==="
+          grep -nE "error:|Error [0-9]|\*\*\*|^-- |undefined|fatal|You should" build.log \
+            | grep -v "Waiting for unfinished" | head -60 || true
+          echo "=== 30 baris sebelum error pertama ==="
+          N=$(grep -nE "\*\*\*|error:" build.log | head -1 | cut -d: -f1)
+          [ -n "$N" ] && sed -n "$((N>30?N-30:1)),${N}p" build.log || true
+
       - name: Kumpulkan output
         id: out
         run: |
