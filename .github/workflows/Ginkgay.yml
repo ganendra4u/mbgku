@@ -123,6 +123,46 @@ jobs:
 
           patch -p1 --no-backup-if-mismatch < "$PATCH" || true
 
+          # Hunk yang gagal di tree Lineage sm6125 diterapkan manual (idempotent)
+          python3 - <<'PY'
+          import re, sys
+
+          # 1) fs/proc/task_mmu.c: include susfs_def.h
+          p = 'fs/proc/task_mmu.c'
+          s = open(p).read()
+          if 'susfs_def.h' not in s:
+              anchor = '#include <linux/mm_inline.h>\n'
+              if anchor not in s:
+                  sys.exit('task_mmu.c: anchor mm_inline.h tidak ketemu')
+              s = s.replace(anchor, anchor + '#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n#include <linux/susfs_def.h>\n#endif\n', 1)
+              open(p, 'w').write(s)
+
+          # 2) fs/proc/cmdline.c: spoof cmdline
+          p = 'fs/proc/cmdline.c'
+          s = open(p).read()
+          if 'susfs_spoof_cmdline_or_bootconfig' not in s:
+              m = re.search(r'^static int cmdline_proc_show\(struct seq_file \*m, void \*v\)\n\{\n', s, re.M)
+              if not m:
+                  sys.exit('cmdline.c: fungsi cmdline_proc_show tidak ketemu')
+              decl = r'''#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+          extern int susfs_spoof_cmdline_or_bootconfig(struct seq_file *m);
+          #endif
+
+          '''
+              body = r'''#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+              if (!susfs_spoof_cmdline_or_bootconfig(m)) {
+                  seq_putc(m, '\n');
+                  return 0;
+              }
+          #endif
+          '''
+              s = s[:m.start()] + decl + m.group(0) + body + s[m.end():]
+              open(p, 'w').write(s)
+          PY
+
+          # hunk yang sudah ditangani tidak perlu .rej lagi
+          rm -f fs/proc/task_mmu.c.rej fs/proc/cmdline.c.rej
+
           REJ=$(find . -name '*.rej' -not -path './.git/*')
           if [ -n "$REJ" ]; then
             echo "Hunk SUSFS yang GAGAL diterapkan:"
@@ -133,6 +173,7 @@ jobs:
 
           test -f fs/susfs.c
           grep -n "SUSFS_VERSION" include/linux/susfs.h
+          grep -n "susfs" fs/proc/cmdline.c fs/proc/task_mmu.c
 
       - name: Atur defconfig
         run: |
