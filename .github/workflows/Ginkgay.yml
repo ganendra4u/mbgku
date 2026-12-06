@@ -180,6 +180,7 @@ jobs:
           cd kernel
           # Mode inline-SUSFS BakaSU butuh hook yang tidak dibawa patch SUSFS kernel-4.14.
           # Jadi dipakai mode MANUAL HOOK sesuai dokumentasi BakaSU (non-GKI 4.14).
+          grep -n "do_execveat_common\|__do_execve_file\|out_ret:\|IS_ERR(filename)" fs/exec.c || true
           python3 - <<'PY'
           import re, sys
 
@@ -189,12 +190,18 @@ jobs:
               if mk in s:
                   print('%s: sudah ada (%s), dilewati' % (path, mk[:40]))
                   return
-              m = re.search(func_pat, s, re.M)
-              if not m:
-                  sys.exit('%s: fungsi tidak ketemu (%s)' % (path, func_pat))
-              i = s.find(anchor, m.end())
+              pats = func_pat if isinstance(func_pat, (list, tuple)) else [func_pat]
+              m = None
+              i = -1
+              for fp in pats:
+                  m = re.search(fp, s, re.M)
+                  if not m:
+                      continue
+                  i = s.find(anchor, m.end())
+                  if i >= 0:
+                      break
               if i < 0:
-                  sys.exit('%s: anchor tidak ketemu: %r' % (path, anchor))
+                  sys.exit('%s: fungsi/anchor tidak ketemu: %r %r' % (path, pats, anchor))
               if after:
                   pos = s.find('\n', i) + 1
               else:
@@ -217,11 +224,11 @@ jobs:
                H + '\tksu_handle_newfstat_ret(&fd, &statbuf);\n#endif\n')
 
           # --- execve (3.14+) ---
-          hook('fs/exec.c', r'^static int do_execveat_common\(',
+          hook('fs/exec.c', [r'^static int __do_execve_file\(', r'^static int do_execveat_common\('],
                'if (IS_ERR(filename))',
                H + '\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n#endif\n\n',
                decl=H + '__attribute__((hot))\nextern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,\n\t\t\t\tvoid *argv, void *envp, int *flags);\n__attribute__((hot))\nextern int ksu_handle_post_execveat(int *fd, struct filename **filename_ptr,\n\t\t\t\tvoid *argv, void *envp, int *flags, int *retval);\n#endif\n\n')
-          hook('fs/exec.c', r'^static int do_execveat_common\(',
+          hook('fs/exec.c', [r'^static int __do_execve_file\(', r'^static int do_execveat_common\('],
                'out_ret:\n',
                H + '\tksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);\n#endif\n',
                after=True)
@@ -282,12 +289,17 @@ jobs:
       - name: Ringkasan error build
         if: failure()
         run: |
+          if [ ! -f build.log ]; then
+            echo "build.log belum ada: gagal terjadi sebelum step Build kernel (lihat step yang merah di atas)."
+            exit 0
+          fi
           echo "=== Baris error/penting dari build.log ==="
           grep -nE "error:|Error [0-9]|\*\*\*|^-- |undefined|fatal|You should" build.log \
             | grep -v "Waiting for unfinished" | head -60 || true
           echo "=== 30 baris sebelum error pertama ==="
-          N=$(grep -nE "\*\*\*|error:" build.log | head -1 | cut -d: -f1)
-          [ -n "$N" ] && sed -n "$((N>30?N-30:1)),${N}p" build.log || true
+          N=$(grep -nE "\*\*\*|error:" build.log | head -1 | cut -d: -f1 || true)
+          if [ -n "$N" ]; then sed -n "$((N>30?N-30:1)),${N}p" build.log; fi
+          exit 0
 
       - name: Kumpulkan output
         id: out
