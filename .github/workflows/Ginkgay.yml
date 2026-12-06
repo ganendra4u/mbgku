@@ -20,22 +20,22 @@ on:
         default: "bakasu"
         type: choice
         options:
-          - resukisu
           - bakasu
+          - resukisu
       ksu_ref:
         description: "Branch/tag/commit KSU (kosong = main)"
         default: ""
         type: string
       hook_mode:
-        description: "manual = KernelSU + hook manual (tanpa SUSFS, paling stabil di 4.14). susfs-inline = patch SUSFS (eksperimen)"
-        default: "manual"
+        description: "manual = KernelSU + hook manual (tanpa SUSFS, paling stabil). susfs-inline = SUSFS v2.x + hook inline BakaSU"
+        default: "susfs-inline"
         type: choice
         options:
-          - manual
           - susfs-inline
-      susfs_branch:
-        description: "Branch SUSFS (gitlab.com/simonpunk/susfs4ksu)"
-        default: "kernel-4.14"
+          - manual
+      susfs_ref:
+        description: "Commit/branch backport SUSFS non-GKI (JackA1ltman/NonGKI_Kernel_Build_2nd). Pakai SHA lengkap; kosong = HEAD"
+        default: "ec069a4e34f992d602a6b40d2e211df2516e2865"
         type: string
       llvm_ver:
         description: "Versi clang (apt)"
@@ -52,8 +52,9 @@ env:
   EXTRA_CONFIG: ${{ inputs.extra_config }}
   KSU_VARIANT: ${{ inputs.ksu_variant }}
   KSU_REF: ${{ inputs.ksu_ref }}
-  SUSFS_BRANCH: ${{ inputs.susfs_branch }}
   HOOK_MODE: ${{ inputs.hook_mode }}
+  SUSFS_REPO: JackA1ltman/NonGKI_Kernel_Build_2nd
+  SUSFS_REF: ${{ inputs.susfs_ref }}
   LLVM_VER: ${{ inputs.llvm_ver }}
   KBUILD_BUILD_USER: ganendra4ever
   KBUILD_BUILD_HOST: jhTeam-Kernel
@@ -72,7 +73,7 @@ jobs:
     timeout-minutes: 120
 
     steps:
-      # ---------------------------------------------------------------- 1. Persiapan
+      # ================================================================ 1. Persiapan
       - name: Checkout kernel tree
         uses: actions/checkout@v4
         with:
@@ -104,7 +105,7 @@ jobs:
             exit 1
           fi
 
-      # ---------------------------------------------------------------- 2. KernelSU
+      # ================================================================ 2. KernelSU
       - name: Integrasi KernelSU (BakaSU / ReSukiSU)
         run: |
           cd kernel
@@ -124,34 +125,49 @@ jobs:
       - name: Info KernelSU (diagnostik)
         run: |
           cd kernel
-          echo "=== Kconfig KernelSU ==="
-          grep -n -B1 -A10 "config KSU_MANUAL_HOOK\|config KSU_SUSFS$" KernelSU/kernel/Kconfig | head -90 || true
-          echo "=== manual_hook_check.mk (lengkap) ==="
+          echo "=== Kconfig KernelSU (hook mode + SUSFS) ==="
+          grep -n -B1 -A12 "config KSU_MANUAL_HOOK\|config KSU_SUSFS$" KernelSU/kernel/Kconfig | head -120 || true
+          echo "=== manual_hook_check.mk ==="
           cat KernelSU/kernel/tools/manual_hook_check.mk 2>/dev/null || true
           echo "=== inline_hook_check.mk ==="
           cat KernelSU/kernel/tools/inline_hook_check.mk 2>/dev/null || true
           echo "=== Prototype hook di sisi KernelSU ==="
-          grep -rn "ksu_handle_fstat64_ret\|ksu_handle_newfstat_ret" KernelSU/kernel --include=*.c --include=*.h | head -10 || true
+          grep -rnE "ksu_handle_(fstat64_ret|newfstat_ret|vfs_fstat|sys_read|input_handle_event|setresuid|post_execveat)\b" \
+            KernelSU/kernel --include=*.c --include=*.h | head -30 || true
 
-      # ---------------------------------------------------------------- 3. SUSFS (opsional)
-      - name: Patch SUSFS
+      # ================================================================ 3. SUSFS (hanya mode susfs-inline)
+      # Upstream susfs4ksu branch kernel-4.14 sudah usang (v1.5.x) dan tidak punya API yang
+      # dipanggil BakaSU. Dipakai backport non-GKI JackA1ltman (SUSFS v2.x) untuk 4.14.
+      - name: Patch SUSFS (backport non-GKI)
         if: ${{ inputs.hook_mode == 'susfs-inline' }}
         run: |
+          set -e
+          S="$GITHUB_WORKSPACE/susfs-src"
+          rm -rf "$S"; mkdir -p "$S"
+          git -C "$S" init -q
+          git -C "$S" remote add origin "https://github.com/${SUSFS_REPO}.git"
+          git -C "$S" fetch -q --depth=1 origin "${SUSFS_REF:-HEAD}"
+          git -C "$S" checkout -q FETCH_HEAD
+          echo "SUSFS source: ${SUSFS_REPO} @ $(git -C "$S" rev-parse HEAD)"
+
           cd kernel
-          git clone --depth=1 -b "$SUSFS_BRANCH" https://gitlab.com/simonpunk/susfs4ksu.git ../susfs
-          PATCH=$(ls ../susfs/kernel_patches/50_add_susfs_in_kernel-*.patch | head -1)
+          KV=$(make -s kernelversion 2>/dev/null | cut -d. -f1-2)
+          PATCH="$S/Patches/Patch/susfs_patch_to_${KV}.patch"
+          if [ ! -f "$PATCH" ]; then
+            echo "Patch untuk kernel ${KV} tidak ada: $PATCH"
+            ls -R "$S/Patches" | head -60
+            exit 1
+          fi
           echo "Patch: $PATCH"
-
-          cp -v ../susfs/kernel_patches/fs/* fs/
-          cp -v ../susfs/kernel_patches/include/linux/* include/linux/
-
-          patch -p1 --no-backup-if-mismatch < "$PATCH" || true
+          patch -p1 -N -F3 --no-backup-if-mismatch < "$PATCH" || true
 
           # Hunk yang gagal di tree Lineage sm6125 diterapkan manual (idempotent)
           python3 - <<'PY'
           import re, sys
 
-          # 1) fs/proc/task_mmu.c: include susfs_def.h
+          fixed = []
+
+          # 1) fs/proc/task_mmu.c: include susfs_def.h (kalau hunk patch ditolak)
           p = 'fs/proc/task_mmu.c'
           s = open(p).read()
           if 'susfs_def.h' not in s:
@@ -160,32 +176,36 @@ jobs:
                   sys.exit('task_mmu.c: anchor mm_inline.h tidak ketemu')
               s = s.replace(anchor, anchor + '#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n#include <linux/susfs_def.h>\n#endif\n', 1)
               open(p, 'w').write(s)
+              fixed.append(p)
 
-          # 2) fs/proc/cmdline.c: spoof cmdline
+          # 2) fs/proc/cmdline.c: spoof cmdline (kalau hunk patch ditolak)
           p = 'fs/proc/cmdline.c'
           s = open(p).read()
           if 'susfs_spoof_cmdline_or_bootconfig' not in s:
               m = re.search(r'^static int cmdline_proc_show\(struct seq_file \*m, void \*v\)\n\{\n', s, re.M)
               if not m:
                   sys.exit('cmdline.c: fungsi cmdline_proc_show tidak ketemu')
-              decl = r'''#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
-          extern int susfs_spoof_cmdline_or_bootconfig(struct seq_file *m);
-          #endif
-
-          '''
-              body = r'''#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
-              if (!susfs_spoof_cmdline_or_bootconfig(m)) {
-                  seq_putc(m, '\n');
-                  return 0;
-              }
-          #endif
-          '''
+              decl = ('#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\n'
+                      'extern int susfs_spoof_cmdline_or_bootconfig(struct seq_file *m);\n'
+                      '#endif\n\n')
+              body = ('#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\n'
+                      '\tif (!susfs_spoof_cmdline_or_bootconfig(m)) {\n'
+                      "\t\tseq_putc(m, '\\n');\n"
+                      '\t\treturn 0;\n'
+                      '\t}\n'
+                      '#endif\n')
               s = s[:m.start()] + decl + m.group(0) + body + s[m.end():]
               open(p, 'w').write(s)
+              fixed.append(p)
+
+          open('../susfs_fixed.txt', 'w').write('\n'.join(fixed) + ('\n' if fixed else ''))
+          print('Hunk yang ditangani manual:', fixed or 'tidak ada')
           PY
 
-          # hunk yang sudah ditangani tidak perlu .rej lagi
-          rm -f fs/proc/task_mmu.c.rej fs/proc/cmdline.c.rej
+          # .rej dari file yang sudah ditangani manual tidak perlu lagi
+          while read -r f; do
+            [ -n "$f" ] && rm -f "${f}.rej"
+          done < ../susfs_fixed.txt
 
           REJ=$(find . -name '*.rej' -not -path './.git/*')
           if [ -n "$REJ" ]; then
@@ -196,25 +216,47 @@ jobs:
           fi
 
           test -f fs/susfs.c
-          grep -n "SUSFS_VERSION" include/linux/susfs.h
-          grep -n "susfs" fs/proc/cmdline.c fs/proc/task_mmu.c
+          grep -n "SUSFS_VERSION" include/linux/susfs.h || true
+          git status --short | head -40
 
-      # ---------------------------------------------------------------- 4. Hook manual
-      - name: Hook manual KernelSU (stat, fstat64, execve, faccessat, reboot, setresuid)
+      # ================================================================ 4. Hook KernelSU
+      - name: Hook KernelSU (sesuai hook_mode)
         run: |
           cd kernel
-          # Mode inline-SUSFS BakaSU butuh hook yang tidak dibawa patch SUSFS kernel-4.14.
-          # Jadi dipakai mode MANUAL HOOK sesuai dokumentasi BakaSU (non-GKI 4.14).
           grep -n "do_execveat_common\|__do_execve_file\|out_ret:\|IS_ERR(filename)" fs/exec.c || true
-          grep -n "SYSCALL_DEFINE2(newfstat\|SYSCALL_DEFINE2(fstat64\|__ARCH_WANT_STAT64\|__ARCH_WANT_COMPAT_STAT64" fs/stat.c || true
+          grep -n "SYSCALL_DEFINE2(newfstat\|SYSCALL_DEFINE2(fstat64\|vfs_statx_fd" fs/stat.c || true
           python3 - <<'PY'
           import re, sys, os
+
+          def read_ksu_sources():
+              chunks = []
+              for root, _, files in os.walk('KernelSU/kernel', followlinks=True):
+                  for f in files:
+                      if f.endswith(('.c', '.h')):
+                          try:
+                              chunks.append(open(os.path.join(root, f), errors='ignore').read())
+                          except OSError:
+                              pass
+              return '\n'.join(chunks)
+
+          KSU = read_ksu_sources()
+
+          def ksu_has(sym):
+              return re.search(r'\b' + sym + r'\b', KSU) is not None
+
+          def ksu_proto(sym):
+              # ambil return type + parameter dari definisi di sumber KernelSU
+              m = re.search(r'([^\n]*)\b' + sym + r'\s*\(([^;{}]*?)\)\s*\{', KSU, re.S)
+              if not m:
+                  return None
+              rtype = 'void' if (re.search(r'\bvoid\b', m.group(1)) and '*' not in m.group(1)) else 'int'
+              return rtype, ' '.join(m.group(2).split())
 
           def hook(path, func_pat, anchor, call, decl=None, marker=None, after=False, optional=False):
               s = open(path).read()
               mk = marker or call.strip().splitlines()[1].strip()
               if mk in s:
-                  print('%s: sudah ada (%s), dilewati' % (path, mk[:40]))
+                  print('%s: sudah ada (%s), dilewati' % (path, mk[:50]))
                   return
               pats = func_pat if isinstance(func_pat, (list, tuple)) else [func_pat]
               m = None
@@ -239,37 +281,67 @@ jobs:
               if decl:
                   s = s[:m.start()] + decl + s[m.start():]
               open(path, 'w').write(s)
-              print('%s: hook ditambahkan' % path)
+              print('%s: hook ditambahkan (%s)' % (path, mk[:50]))
 
           MODE = os.environ.get('HOOK_MODE', 'manual')
-          H = '#ifdef CONFIG_KSU_MANUAL_HOOK\n' if MODE == 'manual' else '#ifdef CONFIG_KSU\n'
+          INLINE = (MODE != 'manual')
+          # manual   -> CONFIG_KSU_MANUAL_HOOK  (hook dipanggil dari kernel, gated oleh flag KernelSU)
+          # susfs-inline -> CONFIG_KSU_SUSFS    (7 hook "inline" yang dicek inline_hook_check.mk)
+          H = '#ifdef CONFIG_KSU_SUSFS\n' if INLINE else '#ifdef CONFIG_KSU_MANUAL_HOOK\n'
+          print('Mode hook: %s (guard: %s)' % (MODE, H.strip()))
 
-          # --- stat ---
+          # --- stat (newfstatat): dipakai kedua mode ---
+          decl = H + '__attribute__((hot))\nextern int ksu_handle_stat(int *dfd, const char __user **filename_user,\n\t\t\t\tint *flags);\n'
+          if not INLINE:
+              decl += 'extern void ksu_handle_newfstat_ret(unsigned int *fd, struct stat __user **statbuf_ptr);\n'
+          decl += '#endif\n\n'
           hook('fs/stat.c', r'^SYSCALL_DEFINE4\(newfstatat,',
                'error = vfs_fstatat(dfd, filename, &stat, flag);',
                H + '\tksu_handle_stat(&dfd, &filename, &flag);\n#endif\n',
-               decl=H + '__attribute__((hot))\nextern int ksu_handle_stat(int *dfd, const char __user **filename_user,\n\t\t\t\tint *flags);\nextern void ksu_handle_newfstat_ret(unsigned int *fd, struct stat __user **statbuf_ptr);\n#endif\n\n')
-          hook('fs/stat.c', r'^SYSCALL_DEFINE2\(newfstat,',
-               'return error;',
-               H + '\tksu_handle_newfstat_ret(&fd, &statbuf);\n#endif\n')
+               decl=decl)
 
-          # --- fstat64 (dicek manual_hook_check.mk; sebelumnya hilang -> build gagal) ---
-          hook('fs/stat.c', r'^SYSCALL_DEFINE2\(fstat64,',
-               'return error;',
-               H + '\tksu_handle_fstat64_ret(&fd, &statbuf);\n#endif\n',
-               decl=H + 'extern void ksu_handle_fstat64_ret(unsigned long *fd, struct stat64 __user **statbuf_ptr);\n#endif\n\n')
+          if INLINE:
+              # --- vfs_fstat funnel (pengganti newfstat_ret / fstat64_ret di mode SUSFS) ---
+              pr = ksu_proto('ksu_handle_vfs_fstat')
+              if pr is None:
+                  sys.exit('ksu_handle_vfs_fstat tidak ada di sumber KernelSU: versi BakaSU ini tidak punya mode SUSFS inline?')
+              rtype, params = pr
+              print('prototype KernelSU: %s ksu_handle_vfs_fstat(%s)' % (rtype, params))
+              if 'loff_t' not in params:
+                  sys.exit('prototype ksu_handle_vfs_fstat tidak dikenal: (%s). Sesuaikan hook di fs/stat.c manual.' % params)
+              hook('fs/stat.c', r'^int vfs_statx_fd\(',
+                   'return error;',
+                   H + '\tif (!error)\n\t\tksu_handle_vfs_fstat(fd, &stat->size);\n#endif\n',
+                   decl=H + 'extern %s ksu_handle_vfs_fstat(%s);\n#endif\n\n' % (rtype, params),
+                   marker='ksu_handle_vfs_fstat(fd, &stat->size);')
+          else:
+              hook('fs/stat.c', r'^SYSCALL_DEFINE2\(newfstat,',
+                   'return error;',
+                   H + '\tksu_handle_newfstat_ret(&fd, &statbuf);\n#endif\n')
+              # fstat64: dicek manual_hook_check.mk
+              hook('fs/stat.c', r'^SYSCALL_DEFINE2\(fstat64,',
+                   'return error;',
+                   H + '\tksu_handle_fstat64_ret(&fd, &statbuf);\n#endif\n',
+                   decl=H + 'extern void ksu_handle_fstat64_ret(unsigned long *fd, struct stat64 __user **statbuf_ptr);\n#endif\n\n')
 
-          # --- execve (3.14+) ---
-          hook('fs/exec.c', [r'^static int __do_execve_file\(', r'^static int do_execveat_common\('],
-               'if (IS_ERR(filename))',
+          # --- execve ---
+          decl = H + '__attribute__((hot))\nextern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,\n\t\t\t\tvoid *argv, void *envp, int *flags);\n'
+          use_post = (not INLINE) and ksu_has('ksu_handle_post_execveat')
+          if use_post:
+              decl += '__attribute__((hot))\nextern int ksu_handle_post_execveat(int *fd, struct filename **filename_ptr,\n\t\t\t\tvoid *argv, void *envp, int *flags, int *retval);\n'
+          elif not INLINE:
+              print('ksu_handle_post_execveat tidak ada di KernelSU, hook post-exec dilewati')
+          decl += '#endif\n\n'
+          EXEC = [r'^static int __do_execve_file\(', r'^static int do_execveat_common\(']
+          hook('fs/exec.c', EXEC, 'if (IS_ERR(filename))',
                H + '\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n#endif\n\n',
-               decl=H + '__attribute__((hot))\nextern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,\n\t\t\t\tvoid *argv, void *envp, int *flags);\n__attribute__((hot))\nextern int ksu_handle_post_execveat(int *fd, struct filename **filename_ptr,\n\t\t\t\tvoid *argv, void *envp, int *flags, int *retval);\n#endif\n\n')
-          hook('fs/exec.c', [r'^static int __do_execve_file\(', r'^static int do_execveat_common\('],
-               'out_ret:\n',
-               H + '\tksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);\n#endif\n',
-               after=True)
+               decl=decl)
+          if use_post:
+              hook('fs/exec.c', EXEC, 'out_ret:\n',
+                   H + '\tksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);\n#endif\n',
+                   after=True)
 
-          # --- faccessat (4.19-) ---
+          # --- faccessat ---
           hook('fs/open.c', r'^SYSCALL_DEFINE3\(faccessat,',
                'if (mode & ~S_IRWXO)',
                H + '\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n#endif\n\n',
@@ -281,40 +353,73 @@ jobs:
                H + '\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif\n',
                decl=H + 'extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);\n#endif\n\n')
 
-          # --- setresuid (4.17-) ---
-          # mode manual: setuid dipasang otomatis lewat LSM (AUTO_SETUID_HOOK), hook manual tidak perlu
-          if MODE != 'manual':
+          if INLINE:
+              # --- setresuid (mode manual memakai LSM AUTO_SETUID_HOOK, jadi tidak perlu) ---
               hook('kernel/sys.c', r'^(long __sys_setresuid\(|SYSCALL_DEFINE3\(setresuid,)',
                    'kruid = make_kuid(ns, ruid);',
                    H + '\t(void)ksu_handle_setresuid(ruid, euid, suid);\n#endif\n\n',
                    decl=H + 'extern int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid);\n#endif\n\n')
+
+              # --- sys_read (init.rc) ---
+              hook('fs/read_write.c', r'^SYSCALL_DEFINE3\(read,',
+                   'if (f.file) {',
+                   H + '\tksu_handle_sys_read(fd, &buf, &count);\n#endif\n',
+                   decl=H + 'extern __attribute__((cold)) int ksu_handle_sys_read(unsigned int fd,\n\t\t\t\tchar __user **buf_ptr, size_t *count_ptr);\n#endif\n\n')
+
+              # --- input (volume key safe mode) ---
+              hook('drivers/input/input.c', r'^static void input_handle_event\(',
+                   'int disposition = input_get_disposition(dev, type, code, &value);',
+                   H + '\tksu_handle_input_handle_event(&type, &code, &value);\n#endif\n',
+                   decl=H + 'extern int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value);\n#endif\n\n',
+                   after=True)
           PY
 
       - name: Verifikasi hook terpasang
         run: |
           cd kernel
           echo "=== Hook yang terpasang (tanpa extern) ==="
-          grep -rn "ksu_handle_" fs/stat.c fs/exec.c fs/open.c kernel/reboot.c kernel/sys.c | grep -v extern
-          if [ "$HOOK_MODE" = "manual" ]; then
-            MISSING=0
-            for pair in \
-              "fs/stat.c:ksu_handle_stat" \
-              "fs/stat.c:ksu_handle_newfstat_ret" \
-              "fs/stat.c:ksu_handle_fstat64_ret" \
-              "fs/exec.c:ksu_handle_execveat" \
-              "fs/exec.c:ksu_handle_post_execveat" \
-              "fs/open.c:ksu_handle_faccessat" \
-              "kernel/reboot.c:ksu_handle_sys_reboot"; do
-              F="${pair%%:*}"; S="${pair##*:}"
-              if ! grep -q "${S}(" "$F"; then
-                echo "HILANG: $S di $F"; MISSING=1
-              fi
-            done
-            [ "$MISSING" = "0" ] || exit 1
-            echo "Semua hook manual lengkap."
-          fi
+          grep -rn "ksu_handle_" fs/stat.c fs/exec.c fs/open.c fs/read_write.c kernel/reboot.c kernel/sys.c drivers/input/input.c \
+            | grep -v extern || true
 
-      # ---------------------------------------------------------------- 5. Build
+          chk() {  # file simbol: harus ada pemanggilan (bukan hanya extern)
+            if ! grep -v extern "$1" | grep -q "$2("; then
+              echo "HILANG: $2 di $1"; MISSING=1
+            fi
+          }
+          nochk() {  # file regex: simbol lama yang dilarang checker inline
+            if grep -qE "$2" "$1"; then
+              echo "DILARANG ada: $2 di $1"; MISSING=1
+            fi
+          }
+          MISSING=0
+          if [ "$HOOK_MODE" = "manual" ]; then
+            chk fs/stat.c ksu_handle_stat
+            chk fs/stat.c ksu_handle_newfstat_ret
+            chk fs/stat.c ksu_handle_fstat64_ret
+            chk fs/exec.c ksu_handle_execveat
+            chk fs/open.c ksu_handle_faccessat
+            chk kernel/reboot.c ksu_handle_sys_reboot
+          else
+            # 7 hook wajib inline_hook_check.mk BakaSU
+            chk fs/read_write.c ksu_handle_sys_read
+            chk fs/stat.c ksu_handle_stat
+            chk fs/stat.c ksu_handle_vfs_fstat
+            chk fs/exec.c ksu_handle_execveat
+            chk fs/open.c ksu_handle_faccessat
+            chk kernel/reboot.c ksu_handle_sys_reboot
+            chk kernel/sys.c ksu_handle_setresuid
+            chk drivers/input/input.c ksu_handle_input_handle_event
+            # simbol hook lama yang dilarang di mode inline
+            nochk fs/read_write.c 'ksu_vfs_read_hook|ksu_init_rc_hook'
+            nochk fs/stat.c 'ksu_init_rc_hook|ksu_handle_newfstat_ret|ksu_handle_fstat64_ret'
+            nochk fs/exec.c 'ksu_execveat_hook'
+            nochk drivers/input/input.c 'ksu_input_hook'
+            nochk security/selinux/hooks.c 'is_ksu_transition'
+          fi
+          [ "$MISSING" = "0" ] || exit 1
+          echo "Semua hook untuk mode '$HOOK_MODE' lengkap."
+
+      # ================================================================ 5. Build
       - name: Atur defconfig
         run: |
           cd kernel
@@ -328,18 +433,19 @@ jobs:
               echo "CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK=y"
               echo "CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK=y"
             else
+              # KSU_SUSFS satu pilihan (choice) dengan MANUAL_HOOK dan butuh FUSE_FS
               echo "CONFIG_KSU_SUSFS=y"
+              echo "CONFIG_FUSE_FS=y"
             fi
             echo "CONFIG_KALLSYMS=y"
             echo "CONFIG_KALLSYMS_ALL=y"
             echo "# CONFIG_KPROBES is not set"
           } >> "$D"
-          tail -10 "$D"
+          tail -12 "$D"
 
       - name: Build kernel
         run: |
           cd kernel
-          set -o pipefail
           make $MK "${DEFCONFIG}"
           if [ -n "$EXTRA_CONFIG" ]; then
             FR=""
@@ -347,10 +453,33 @@ jobs:
             scripts/kconfig/merge_config.sh -m -O out out/.config $FR
             make $MK olddefconfig
           fi
-          grep -E "CONFIG_KSU|KALLSYMS_ALL|CONFIG_KPROBES" out/.config || true
+          grep -E "CONFIG_KSU|KALLSYMS_ALL|CONFIG_KPROBES|CONFIG_FUSE_FS" out/.config || true
+          if [ "$HOOK_MODE" != "manual" ] && ! grep -q '^CONFIG_KSU_SUSFS=y' out/.config; then
+            echo "CONFIG_KSU_SUSFS tidak aktif di .config (dependensi tidak terpenuhi?). Lihat Kconfig di step 'Info KernelSU'."
+            exit 1
+          fi
           # headers_install harus serial (kalau paralel bisa bentrok)
           make $MK KCFLAGS="$KF" headers_install 2>&1 | tail -3
-          make -j"$(nproc)" $MK KCFLAGS="$KF" 2>&1 | tee ../build.log
+
+          # -k: lanjut walau ada dtbo gagal supaya kelihatan semua error sekaligus
+          set +e
+          make -k -j"$(nproc)" $MK KCFLAGS="$KF" 2>&1 | tee ../build.log
+          RC=${PIPESTATUS[0]}
+          set -e
+          [ "$RC" = "0" ] && exit 0
+
+          B=out/arch/arm64/boot
+          if [ ! -f "$B/Image.gz" ]; then
+            echo "Build gagal sebelum Image.gz terbentuk (bukan sekadar dtbo)."
+            exit 1
+          fi
+          # error selain urusan DTS/DTBO = gagal beneran
+          OTHER=$(grep -E '\*\*\*' ../build.log | grep -viE 'dtb|dts|sub-make' || true)
+          if [ -n "$OTHER" ]; then
+            echo "Ada error non-DTS:"; echo "$OTHER"
+            exit 1
+          fi
+          echo "::warning::Image.gz jadi, tapi ada dtb/dtbo yang gagal dikompilasi (lihat log step ini). Output dirakit manual."
 
       - name: Ringkasan error build
         if: failure()
@@ -367,7 +496,25 @@ jobs:
           if [ -n "$N" ]; then sed -n "$((N>30?N-30:1)),${N}p" build.log; fi
           exit 0
 
-      # ---------------------------------------------------------------- 6. Output
+      - name: Diagnostik DTC (dtb/dtbo gagal)
+        if: always()
+        run: |
+          [ -f build.log ] || exit 0
+          grep -qE "^Error: .*\.dtsi?:[0-9]+" build.log || exit 0
+          echo "=== Error DTC ==="
+          grep -E "^Error: .*\.dtsi?:[0-9]+|^FATAL ERROR|Makefile.dtbo" build.log | sort -u | head -20
+          cd kernel
+          grep -E "^Error: .*\.dtsi?:[0-9]+" ../build.log | sort -u | head -3 | while IFS= read -r L; do
+            F=$(echo "$L" | sed -E 's/^Error: ([^:]+):([0-9]+).*/\1/')
+            N=$(echo "$L" | sed -E 's/^Error: ([^:]+):([0-9]+).*/\2/')
+            echo "=== $F (sekitar baris $N) ==="
+            ( cd out && sed -n "$((N>12?N-12:1)),$((N+4))p" "$F" | cat -A | sed 's/\$$//' ) || true
+            echo "=== file yang meng-include $(basename "$F") ==="
+            grep -rn "$(basename "$F")" arch/arm64/boot/dts --include=*.dts --include=*.dtsi | head -10 || true
+          done
+          exit 0
+
+      # ================================================================ 6. Output
       - name: Kumpulkan output
         id: out
         run: |
@@ -380,10 +527,13 @@ jobs:
           if [ -f "$B/Image.gz-dtb" ]; then
             cp "$B/Image.gz-dtb" ../output/
           else
-            echo "Image.gz-dtb tidak ada, simpan Image.gz + dtb terpisah."
+            echo "Image.gz-dtb tidak terbentuk, dirakit manual dari Image.gz + semua .dtb yang jadi."
+            DTBS=$(find "$B/dts" -name '*.dtb' | sort)
+            [ -n "$DTBS" ] || { echo "Tidak ada .dtb sama sekali"; exit 1; }
+            cat "$B/Image.gz" $DTBS > ../output/Image.gz-dtb
             cp "$B/Image.gz" ../output/
-            find "$B/dts" \( -name '*.dtb' -o -name '*.dtbo' \) -exec cp {} ../output/ \;
           fi
+          find "$B/dts" -name '*.dtbo' -exec cp {} ../output/ \;
           echo "sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
           ls -lh ../output
 
