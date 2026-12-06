@@ -175,6 +175,41 @@ jobs:
           grep -n "SUSFS_VERSION" include/linux/susfs.h
           grep -n "susfs" fs/proc/cmdline.c fs/proc/task_mmu.c
 
+      - name: Hook tambahan (setresuid)
+        run: |
+          cd kernel
+          # Patch SUSFS kernel-4.14 tidak membawa hook ini, tapi BakaSU/ReSukiSU mewajibkannya
+          python3 - <<'PY'
+          import re, sys
+          p = 'kernel/sys.c'
+          s = open(p).read()
+          if 'ksu_handle_setresuid' in s:
+              print('hook setresuid sudah ada, dilewati')
+              sys.exit(0)
+          m = re.search(r'^(long __sys_setresuid\(|SYSCALL_DEFINE3\(setresuid,)', s, re.M)
+          if not m:
+              sys.exit('kernel/sys.c: fungsi setresuid tidak ketemu')
+          anchor = 'kruid = make_kuid(ns, ruid);'
+          i = s.find(anchor, m.start())
+          if i < 0:
+              sys.exit('kernel/sys.c: anchor make_kuid(ns, ruid) tidak ketemu')
+          decl = r'''#ifdef CONFIG_KSU
+          extern int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid);
+          #endif
+
+          '''
+          call = r'''#ifdef CONFIG_KSU
+              (void)ksu_handle_setresuid(ruid, euid, suid);
+          #endif
+
+              '''
+          s = s[:i] + call + s[i:]
+          s = s[:m.start()] + decl + s[m.start():]
+          open(p, 'w').write(s)
+          print('hook setresuid ditambahkan')
+          PY
+          grep -n -B2 -A3 "ksu_handle_setresuid" kernel/sys.c
+
       - name: Atur defconfig
         run: |
           cd kernel
