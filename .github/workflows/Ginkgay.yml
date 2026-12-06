@@ -17,7 +17,7 @@ on:
         type: string
       ksu_variant:
         description: "Sumber KernelSU"
-        default: "resukisu"
+        default: "bakasu"
         type: choice
         options:
           - resukisu
@@ -72,6 +72,7 @@ jobs:
     timeout-minutes: 120
 
     steps:
+      # ---------------------------------------------------------------- 1. Persiapan
       - name: Checkout kernel tree
         uses: actions/checkout@v4
         with:
@@ -103,6 +104,7 @@ jobs:
             exit 1
           fi
 
+      # ---------------------------------------------------------------- 2. KernelSU
       - name: Integrasi KernelSU (BakaSU / ReSukiSU)
         run: |
           cd kernel
@@ -119,16 +121,19 @@ jobs:
           fi
           ls drivers/kernelsu | head
 
-      - name: Info BakaSU (diagnostik)
+      - name: Info KernelSU (diagnostik)
         run: |
           cd kernel
           echo "=== Kconfig KernelSU ==="
           grep -n -B1 -A10 "config KSU_MANUAL_HOOK\|config KSU_SUSFS$" KernelSU/kernel/Kconfig | head -90 || true
+          echo "=== manual_hook_check.mk (lengkap) ==="
+          cat KernelSU/kernel/tools/manual_hook_check.mk 2>/dev/null || true
           echo "=== inline_hook_check.mk ==="
-          cat KernelSU/kernel/tools/inline_hook_check.mk 2>/dev/null | head -80 || true
-          echo "=== manual_hook_check.mk ==="
-          cat KernelSU/kernel/tools/manual_hook_check.mk 2>/dev/null | head -80 || true
+          cat KernelSU/kernel/tools/inline_hook_check.mk 2>/dev/null || true
+          echo "=== Prototype hook di sisi KernelSU ==="
+          grep -rn "ksu_handle_fstat64_ret\|ksu_handle_newfstat_ret" KernelSU/kernel --include=*.c --include=*.h | head -10 || true
 
+      # ---------------------------------------------------------------- 3. SUSFS (opsional)
       - name: Patch SUSFS
         if: ${{ inputs.hook_mode == 'susfs-inline' }}
         run: |
@@ -194,16 +199,18 @@ jobs:
           grep -n "SUSFS_VERSION" include/linux/susfs.h
           grep -n "susfs" fs/proc/cmdline.c fs/proc/task_mmu.c
 
-      - name: Hook manual KernelSU (stat, execve, faccessat, reboot, setresuid)
+      # ---------------------------------------------------------------- 4. Hook manual
+      - name: Hook manual KernelSU (stat, fstat64, execve, faccessat, reboot, setresuid)
         run: |
           cd kernel
           # Mode inline-SUSFS BakaSU butuh hook yang tidak dibawa patch SUSFS kernel-4.14.
           # Jadi dipakai mode MANUAL HOOK sesuai dokumentasi BakaSU (non-GKI 4.14).
           grep -n "do_execveat_common\|__do_execve_file\|out_ret:\|IS_ERR(filename)" fs/exec.c || true
+          grep -n "SYSCALL_DEFINE2(newfstat\|SYSCALL_DEFINE2(fstat64\|__ARCH_WANT_STAT64\|__ARCH_WANT_COMPAT_STAT64" fs/stat.c || true
           python3 - <<'PY'
-          import re, sys
+          import re, sys, os
 
-          def hook(path, func_pat, anchor, call, decl=None, marker=None, after=False):
+          def hook(path, func_pat, anchor, call, decl=None, marker=None, after=False, optional=False):
               s = open(path).read()
               mk = marker or call.strip().splitlines()[1].strip()
               if mk in s:
@@ -220,6 +227,9 @@ jobs:
                   if i >= 0:
                       break
               if i < 0:
+                  if optional:
+                      print('%s: PERINGATAN fungsi/anchor tidak ketemu, dilewati: %r' % (path, pats))
+                      return
                   sys.exit('%s: fungsi/anchor tidak ketemu: %r %r' % (path, pats, anchor))
               if after:
                   pos = s.find('\n', i) + 1
@@ -231,7 +241,6 @@ jobs:
               open(path, 'w').write(s)
               print('%s: hook ditambahkan' % path)
 
-          import os
           MODE = os.environ.get('HOOK_MODE', 'manual')
           H = '#ifdef CONFIG_KSU_MANUAL_HOOK\n' if MODE == 'manual' else '#ifdef CONFIG_KSU\n'
 
@@ -243,6 +252,12 @@ jobs:
           hook('fs/stat.c', r'^SYSCALL_DEFINE2\(newfstat,',
                'return error;',
                H + '\tksu_handle_newfstat_ret(&fd, &statbuf);\n#endif\n')
+
+          # --- fstat64 (dicek manual_hook_check.mk; sebelumnya hilang -> build gagal) ---
+          hook('fs/stat.c', r'^SYSCALL_DEFINE2\(fstat64,',
+               'return error;',
+               H + '\tksu_handle_fstat64_ret(&fd, &statbuf);\n#endif\n',
+               decl=H + 'extern void ksu_handle_fstat64_ret(unsigned long *fd, struct stat64 __user **statbuf_ptr);\n#endif\n\n')
 
           # --- execve (3.14+) ---
           hook('fs/exec.c', [r'^static int __do_execve_file\(', r'^static int do_execveat_common\('],
@@ -274,8 +289,32 @@ jobs:
                    H + '\t(void)ksu_handle_setresuid(ruid, euid, suid);\n#endif\n\n',
                    decl=H + 'extern int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid);\n#endif\n\n')
           PY
-          grep -rn "ksu_handle_" fs/stat.c fs/exec.c fs/open.c kernel/reboot.c kernel/sys.c | grep -v extern
 
+      - name: Verifikasi hook terpasang
+        run: |
+          cd kernel
+          echo "=== Hook yang terpasang (tanpa extern) ==="
+          grep -rn "ksu_handle_" fs/stat.c fs/exec.c fs/open.c kernel/reboot.c kernel/sys.c | grep -v extern
+          if [ "$HOOK_MODE" = "manual" ]; then
+            MISSING=0
+            for pair in \
+              "fs/stat.c:ksu_handle_stat" \
+              "fs/stat.c:ksu_handle_newfstat_ret" \
+              "fs/stat.c:ksu_handle_fstat64_ret" \
+              "fs/exec.c:ksu_handle_execveat" \
+              "fs/exec.c:ksu_handle_post_execveat" \
+              "fs/open.c:ksu_handle_faccessat" \
+              "kernel/reboot.c:ksu_handle_sys_reboot"; do
+              F="${pair%%:*}"; S="${pair##*:}"
+              if ! grep -q "${S}(" "$F"; then
+                echo "HILANG: $S di $F"; MISSING=1
+              fi
+            done
+            [ "$MISSING" = "0" ] || exit 1
+            echo "Semua hook manual lengkap."
+          fi
+
+      # ---------------------------------------------------------------- 5. Build
       - name: Atur defconfig
         run: |
           cd kernel
@@ -328,6 +367,7 @@ jobs:
           if [ -n "$N" ]; then sed -n "$((N>30?N-30:1)),${N}p" build.log; fi
           exit 0
 
+      # ---------------------------------------------------------------- 6. Output
       - name: Kumpulkan output
         id: out
         run: |
