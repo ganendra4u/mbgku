@@ -1,0 +1,183 @@
+name: Build jhTeam-Kernel (sm6125)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_branch:
+        description: "Branch kernel tree (LineageOS/android_kernel_xiaomi_sm6125)"
+        default: "lineage-24.0"
+        type: string
+      defconfig:
+        description: "Defconfig (relatif ke arch/arm64/configs/)"
+        default: "vendor/ginkgo-perf_defconfig"
+        type: string
+      ksu_variant:
+        description: "Sumber KernelSU"
+        default: "resukisu"
+        type: choice
+        options:
+          - resukisu
+          - bakasu
+      ksu_ref:
+        description: "Branch/tag/commit KSU (kosong = main)"
+        default: ""
+        type: string
+      susfs_branch:
+        description: "Branch SUSFS (gitlab.com/simonpunk/susfs4ksu)"
+        default: "kernel-4.14"
+        type: string
+      llvm_ver:
+        description: "Versi clang (apt)"
+        default: "18"
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  KERNEL_REPO: LineageOS/android_kernel_xiaomi_sm6125
+  KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+  DEFCONFIG: ${{ inputs.defconfig }}
+  KSU_VARIANT: ${{ inputs.ksu_variant }}
+  KSU_REF: ${{ inputs.ksu_ref }}
+  SUSFS_BRANCH: ${{ inputs.susfs_branch }}
+  LLVM_VER: ${{ inputs.llvm_ver }}
+  KBUILD_BUILD_USER: ganendra4ever
+  KBUILD_BUILD_HOST: jhTeam-Kernel
+  ARCH: arm64
+  SUBARCH: arm64
+  MK: "O=out LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
+  KF: "-Wno-error -Wno-strict-prototypes -Wno-implicit-function-declaration -Wno-int-conversion -Wno-incompatible-pointer-types -Wno-incompatible-function-pointer-types -Wno-implicit-int -Wno-deprecated-non-prototype"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout kernel tree
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.KERNEL_REPO }}
+          ref: ${{ env.KERNEL_BRANCH }}
+          path: kernel
+          fetch-depth: 1
+
+      - name: Install dependencies + Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git make bc bison flex libssl-dev libelf-dev python3 perl cpio zip unzip \
+            lz4 zstd curl xz-utils patch \
+            clang-${LLVM_VER} lld-${LLVM_VER} llvm-${LLVM_VER} \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+          echo "/usr/lib/llvm-${LLVM_VER}/bin" >> "$GITHUB_PATH"
+
+      - name: Cek clang dan defconfig
+        run: |
+          clang --version | head -1
+          cd kernel
+          make kernelversion
+          if [ ! -f "arch/arm64/configs/${DEFCONFIG}" ]; then
+            echo "Defconfig '${DEFCONFIG}' tidak ada. Pilihan yang tersedia:"
+            find arch/arm64/configs -name '*_defconfig' | sed 's|arch/arm64/configs/||' | sort | head -80
+            exit 1
+          fi
+
+      - name: Integrasi KernelSU (BakaSU / ReSukiSU)
+        run: |
+          cd kernel
+          case "$KSU_VARIANT" in
+            bakasu)   URL="https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" ;;
+            resukisu) URL="https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh" ;;
+            *) echo "Variant tidak dikenal: $KSU_VARIANT"; exit 1 ;;
+          esac
+          echo "Setup: $URL (ref: ${KSU_REF:-main})"
+          if [ -n "$KSU_REF" ]; then
+            curl -LSs "$URL" | bash -s "$KSU_REF"
+          else
+            curl -LSs "$URL" | bash
+          fi
+          ls drivers/kernelsu | head
+
+      - name: Patch SUSFS
+        run: |
+          cd kernel
+          git clone --depth=1 -b "$SUSFS_BRANCH" https://gitlab.com/simonpunk/susfs4ksu.git ../susfs
+          PATCH=$(ls ../susfs/kernel_patches/50_add_susfs_in_kernel-*.patch | head -1)
+          echo "Patch: $PATCH"
+
+          cp -v ../susfs/kernel_patches/fs/* fs/
+          cp -v ../susfs/kernel_patches/include/linux/* include/linux/
+
+          patch -p1 --no-backup-if-mismatch < "$PATCH" || true
+
+          REJ=$(find . -name '*.rej' -not -path './.git/*')
+          if [ -n "$REJ" ]; then
+            echo "Hunk SUSFS yang GAGAL diterapkan:"
+            echo "$REJ"
+            for f in $REJ; do echo "=== $f ==="; cat "$f"; done
+            exit 1
+          fi
+
+          test -f fs/susfs.c
+          grep -n "SUSFS_VERSION" include/linux/susfs.h
+
+      - name: Atur defconfig
+        run: |
+          cd kernel
+          D="arch/arm64/configs/${DEFCONFIG}"
+          sed -i -e '/CONFIG_KSU/d' -e '/CONFIG_KPROBES/d' "$D"
+          cat >> "$D" <<'EOF'
+          CONFIG_KSU=y
+          CONFIG_KSU_SUSFS=y
+          # CONFIG_KPROBES is not set
+          EOF
+          tail -4 "$D"
+
+      - name: Build kernel
+        run: |
+          cd kernel
+          set -o pipefail
+          make $MK "${DEFCONFIG}"
+          # headers_install harus serial (kalau paralel bisa bentrok)
+          make $MK KCFLAGS="$KF" headers_install 2>&1 | tail -3
+          make -j"$(nproc)" $MK KCFLAGS="$KF" 2>&1 | tee ../build.log
+
+      - name: Kumpulkan output
+        id: out
+        run: |
+          cd kernel
+          B=out/arch/arm64/boot
+          ls -lh "$B"
+          strings "$B/Image" | grep "Linux version" | head -1
+          grep -E "CONFIG_KSU" out/.config
+          mkdir -p ../output
+          if [ -f "$B/Image.gz-dtb" ]; then
+            cp "$B/Image.gz-dtb" ../output/
+          else
+            echo "Image.gz-dtb tidak ada, simpan Image.gz + dtb terpisah."
+            cp "$B/Image.gz" ../output/
+            find "$B/dts" \( -name '*.dtb' -o -name '*.dtbo' \) -exec cp {} ../output/ \;
+          fi
+          echo "sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          ls -lh ../output
+
+      - name: Upload hasil build
+        uses: actions/upload-artifact@v4
+        with:
+          name: jhTeam-Kernel-sm6125-${{ steps.out.outputs.sha }}
+          path: output/*
+
+      - name: Upload build log (kalau gagal)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+          
