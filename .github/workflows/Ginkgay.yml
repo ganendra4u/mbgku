@@ -26,6 +26,13 @@ on:
         description: "Branch/tag/commit KSU (kosong = main)"
         default: ""
         type: string
+      hook_mode:
+        description: "manual = KernelSU + hook manual (tanpa SUSFS, paling stabil di 4.14). susfs-inline = patch SUSFS (eksperimen)"
+        default: "manual"
+        type: choice
+        options:
+          - manual
+          - susfs-inline
       susfs_branch:
         description: "Branch SUSFS (gitlab.com/simonpunk/susfs4ksu)"
         default: "kernel-4.14"
@@ -46,6 +53,7 @@ env:
   KSU_VARIANT: ${{ inputs.ksu_variant }}
   KSU_REF: ${{ inputs.ksu_ref }}
   SUSFS_BRANCH: ${{ inputs.susfs_branch }}
+  HOOK_MODE: ${{ inputs.hook_mode }}
   LLVM_VER: ${{ inputs.llvm_ver }}
   KBUILD_BUILD_USER: ganendra4ever
   KBUILD_BUILD_HOST: jhTeam-Kernel
@@ -111,7 +119,18 @@ jobs:
           fi
           ls drivers/kernelsu | head
 
+      - name: Info BakaSU (diagnostik)
+        run: |
+          cd kernel
+          echo "=== Kconfig KernelSU ==="
+          grep -n -B1 -A10 "config KSU_MANUAL_HOOK\|config KSU_SUSFS$" KernelSU/kernel/Kconfig | head -90 || true
+          echo "=== inline_hook_check.mk ==="
+          cat KernelSU/kernel/tools/inline_hook_check.mk 2>/dev/null | head -80 || true
+          echo "=== manual_hook_check.mk ==="
+          cat KernelSU/kernel/tools/manual_hook_check.mk 2>/dev/null | head -80 || true
+
       - name: Patch SUSFS
+        if: ${{ inputs.hook_mode == 'susfs-inline' }}
         run: |
           cd kernel
           git clone --depth=1 -b "$SUSFS_BRANCH" https://gitlab.com/simonpunk/susfs4ksu.git ../susfs
@@ -212,7 +231,9 @@ jobs:
               open(path, 'w').write(s)
               print('%s: hook ditambahkan' % path)
 
-          H = '#ifdef CONFIG_KSU_MANUAL_HOOK\n'
+          import os
+          MODE = os.environ.get('HOOK_MODE', 'manual')
+          H = '#ifdef CONFIG_KSU_MANUAL_HOOK\n' if MODE == 'manual' else '#ifdef CONFIG_KSU\n'
 
           # --- stat ---
           hook('fs/stat.c', r'^SYSCALL_DEFINE4\(newfstatat,',
@@ -246,10 +267,12 @@ jobs:
                decl=H + 'extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);\n#endif\n\n')
 
           # --- setresuid (4.17-) ---
-          hook('kernel/sys.c', r'^(long __sys_setresuid\(|SYSCALL_DEFINE3\(setresuid,)',
-               'kruid = make_kuid(ns, ruid);',
-               H + '\t(void)ksu_handle_setresuid(ruid, euid, suid);\n#endif\n\n',
-               decl=H + 'extern int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid);\n#endif\n\n')
+          # mode manual: setuid dipasang otomatis lewat LSM (AUTO_SETUID_HOOK), hook manual tidak perlu
+          if MODE != 'manual':
+              hook('kernel/sys.c', r'^(long __sys_setresuid\(|SYSCALL_DEFINE3\(setresuid,)',
+                   'kruid = make_kuid(ns, ruid);',
+                   H + '\t(void)ksu_handle_setresuid(ruid, euid, suid);\n#endif\n\n',
+                   decl=H + 'extern int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid);\n#endif\n\n')
           PY
           grep -rn "ksu_handle_" fs/stat.c fs/exec.c fs/open.c kernel/reboot.c kernel/sys.c | grep -v extern
 
@@ -258,17 +281,20 @@ jobs:
           cd kernel
           D="arch/arm64/configs/${DEFCONFIG}"
           sed -i -e '/CONFIG_KSU/d' -e '/CONFIG_KPROBES/d' -e '/CONFIG_KALLSYMS_ALL/d' "$D"
-          cat >> "$D" <<'EOF'
-          CONFIG_KSU=y
-          CONFIG_KSU_MANUAL_HOOK=y
-          CONFIG_KSU_SUSFS=y
-          # CONFIG_KSU_MANUAL_HOOK_AUTO_SETUID_HOOK is not set
-          CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK=y
-          CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK=y
-          CONFIG_KALLSYMS=y
-          CONFIG_KALLSYMS_ALL=y
-          # CONFIG_KPROBES is not set
-          EOF
+          {
+            echo "CONFIG_KSU=y"
+            if [ "$HOOK_MODE" = "manual" ]; then
+              echo "CONFIG_KSU_MANUAL_HOOK=y"
+              echo "CONFIG_KSU_MANUAL_HOOK_AUTO_SETUID_HOOK=y"
+              echo "CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK=y"
+              echo "CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK=y"
+            else
+              echo "CONFIG_KSU_SUSFS=y"
+            fi
+            echo "CONFIG_KALLSYMS=y"
+            echo "CONFIG_KALLSYMS_ALL=y"
+            echo "# CONFIG_KPROBES is not set"
+          } >> "$D"
           tail -10 "$D"
 
       - name: Build kernel
@@ -282,6 +308,7 @@ jobs:
             scripts/kconfig/merge_config.sh -m -O out out/.config $FR
             make $MK olddefconfig
           fi
+          grep -E "CONFIG_KSU|KALLSYMS_ALL|CONFIG_KPROBES" out/.config || true
           # headers_install harus serial (kalau paralel bisa bentrok)
           make $MK KCFLAGS="$KF" headers_install 2>&1 | tail -3
           make -j"$(nproc)" $MK KCFLAGS="$KF" 2>&1 | tee ../build.log
