@@ -9,7 +9,11 @@ on:
         type: string
       defconfig:
         description: "Defconfig (relatif ke arch/arm64/configs/)"
-        default: "vendor/ginkgo-perf_defconfig"
+        default: "vendor/trinket-perf_defconfig"
+        type: string
+      extra_config:
+        description: "Fragment .config tambahan untuk ginkgo, pisah spasi (relatif ke arch/arm64/configs/). Kosongkan kalau tidak ada"
+        default: ""
         type: string
       ksu_variant:
         description: "Sumber KernelSU"
@@ -38,6 +42,7 @@ env:
   KERNEL_REPO: LineageOS/android_kernel_xiaomi_sm6125
   KERNEL_BRANCH: ${{ inputs.kernel_branch }}
   DEFCONFIG: ${{ inputs.defconfig }}
+  EXTRA_CONFIG: ${{ inputs.extra_config }}
   KSU_VARIANT: ${{ inputs.ksu_variant }}
   KSU_REF: ${{ inputs.ksu_ref }}
   SUSFS_BRANCH: ${{ inputs.susfs_branch }}
@@ -81,7 +86,9 @@ jobs:
         run: |
           clang --version | head -1
           cd kernel
-          make kernelversion
+          echo "Kernel version: $(make -s kernelversion 2>/dev/null)"
+          echo "Fragment *.config (info):"
+          find arch/arm64/configs -name '*.config' | sed 's|arch/arm64/configs/||' | sort | head -20
           if [ ! -f "arch/arm64/configs/${DEFCONFIG}" ]; then
             echo "Defconfig '${DEFCONFIG}' tidak ada. Pilihan yang tersedia:"
             find arch/arm64/configs -name '*_defconfig' | sed 's|arch/arm64/configs/||' | sort | head -80
@@ -144,6 +151,12 @@ jobs:
           cd kernel
           set -o pipefail
           make $MK "${DEFCONFIG}"
+          if [ -n "$EXTRA_CONFIG" ]; then
+            FR=""
+            for f in $EXTRA_CONFIG; do FR="$FR arch/arm64/configs/$f"; done
+            scripts/kconfig/merge_config.sh -m -O out out/.config $FR
+            make $MK olddefconfig
+          fi
           # headers_install harus serial (kalau paralel bisa bentrok)
           make $MK KCFLAGS="$KF" headers_install 2>&1 | tail -3
           make -j"$(nproc)" $MK KCFLAGS="$KF" 2>&1 | tee ../build.log
@@ -180,4 +193,3 @@ jobs:
           name: build-log
           path: build.log
           if-no-files-found: ignore
-          
