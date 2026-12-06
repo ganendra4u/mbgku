@@ -175,52 +175,94 @@ jobs:
           grep -n "SUSFS_VERSION" include/linux/susfs.h
           grep -n "susfs" fs/proc/cmdline.c fs/proc/task_mmu.c
 
-      - name: Hook tambahan (setresuid)
+      - name: Hook manual KernelSU (stat, execve, faccessat, reboot, setresuid)
         run: |
           cd kernel
-          # Patch SUSFS kernel-4.14 tidak membawa hook ini, tapi BakaSU/ReSukiSU mewajibkannya
+          # Mode inline-SUSFS BakaSU butuh hook yang tidak dibawa patch SUSFS kernel-4.14.
+          # Jadi dipakai mode MANUAL HOOK sesuai dokumentasi BakaSU (non-GKI 4.14).
           python3 - <<'PY'
           import re, sys
-          p = 'kernel/sys.c'
-          s = open(p).read()
-          if 'ksu_handle_setresuid' in s:
-              print('hook setresuid sudah ada, dilewati')
-              sys.exit(0)
-          m = re.search(r'^(long __sys_setresuid\(|SYSCALL_DEFINE3\(setresuid,)', s, re.M)
-          if not m:
-              sys.exit('kernel/sys.c: fungsi setresuid tidak ketemu')
-          anchor = 'kruid = make_kuid(ns, ruid);'
-          i = s.find(anchor, m.start())
-          if i < 0:
-              sys.exit('kernel/sys.c: anchor make_kuid(ns, ruid) tidak ketemu')
-          decl = r'''#ifdef CONFIG_KSU
-          extern int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid);
-          #endif
 
-          '''
-          call = r'''#ifdef CONFIG_KSU
-              (void)ksu_handle_setresuid(ruid, euid, suid);
-          #endif
+          def hook(path, func_pat, anchor, call, decl=None, marker=None, after=False):
+              s = open(path).read()
+              mk = marker or call.strip().splitlines()[1].strip()
+              if mk in s:
+                  print('%s: sudah ada (%s), dilewati' % (path, mk[:40]))
+                  return
+              m = re.search(func_pat, s, re.M)
+              if not m:
+                  sys.exit('%s: fungsi tidak ketemu (%s)' % (path, func_pat))
+              i = s.find(anchor, m.end())
+              if i < 0:
+                  sys.exit('%s: anchor tidak ketemu: %r' % (path, anchor))
+              if after:
+                  pos = s.find('\n', i) + 1
+              else:
+                  pos = s.rfind('\n', 0, i) + 1
+              s = s[:pos] + call + s[pos:]
+              if decl:
+                  s = s[:m.start()] + decl + s[m.start():]
+              open(path, 'w').write(s)
+              print('%s: hook ditambahkan' % path)
 
-              '''
-          s = s[:i] + call + s[i:]
-          s = s[:m.start()] + decl + s[m.start():]
-          open(p, 'w').write(s)
-          print('hook setresuid ditambahkan')
+          H = '#ifdef CONFIG_KSU_MANUAL_HOOK\n'
+
+          # --- stat ---
+          hook('fs/stat.c', r'^SYSCALL_DEFINE4\(newfstatat,',
+               'error = vfs_fstatat(dfd, filename, &stat, flag);',
+               H + '\tksu_handle_stat(&dfd, &filename, &flag);\n#endif\n',
+               decl=H + '__attribute__((hot))\nextern int ksu_handle_stat(int *dfd, const char __user **filename_user,\n\t\t\t\tint *flags);\nextern void ksu_handle_newfstat_ret(unsigned int *fd, struct stat __user **statbuf_ptr);\n#endif\n\n')
+          hook('fs/stat.c', r'^SYSCALL_DEFINE2\(newfstat,',
+               'return error;',
+               H + '\tksu_handle_newfstat_ret(&fd, &statbuf);\n#endif\n')
+
+          # --- execve (3.14+) ---
+          hook('fs/exec.c', r'^static int do_execveat_common\(',
+               'if (IS_ERR(filename))',
+               H + '\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n#endif\n\n',
+               decl=H + '__attribute__((hot))\nextern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,\n\t\t\t\tvoid *argv, void *envp, int *flags);\n__attribute__((hot))\nextern int ksu_handle_post_execveat(int *fd, struct filename **filename_ptr,\n\t\t\t\tvoid *argv, void *envp, int *flags, int *retval);\n#endif\n\n')
+          hook('fs/exec.c', r'^static int do_execveat_common\(',
+               'out_ret:\n',
+               H + '\tksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);\n#endif\n',
+               after=True)
+
+          # --- faccessat (4.19-) ---
+          hook('fs/open.c', r'^SYSCALL_DEFINE3\(faccessat,',
+               'if (mode & ~S_IRWXO)',
+               H + '\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n#endif\n\n',
+               decl=H + '__attribute__((hot))\nextern int ksu_handle_faccessat(int *dfd, const char __user **filename_user,\n\t\t\t\tint *mode, int *flags);\n#endif\n\n')
+
+          # --- sys_reboot ---
+          hook('kernel/reboot.c', r'^SYSCALL_DEFINE4\(reboot,',
+               '/* We only trust the superuser',
+               H + '\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif\n',
+               decl=H + 'extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);\n#endif\n\n')
+
+          # --- setresuid (4.17-) ---
+          hook('kernel/sys.c', r'^(long __sys_setresuid\(|SYSCALL_DEFINE3\(setresuid,)',
+               'kruid = make_kuid(ns, ruid);',
+               H + '\t(void)ksu_handle_setresuid(ruid, euid, suid);\n#endif\n\n',
+               decl=H + 'extern int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid);\n#endif\n\n')
           PY
-          grep -n -B2 -A3 "ksu_handle_setresuid" kernel/sys.c
+          grep -rn "ksu_handle_" fs/stat.c fs/exec.c fs/open.c kernel/reboot.c kernel/sys.c | grep -v extern
 
       - name: Atur defconfig
         run: |
           cd kernel
           D="arch/arm64/configs/${DEFCONFIG}"
-          sed -i -e '/CONFIG_KSU/d' -e '/CONFIG_KPROBES/d' "$D"
+          sed -i -e '/CONFIG_KSU/d' -e '/CONFIG_KPROBES/d' -e '/CONFIG_KALLSYMS_ALL/d' "$D"
           cat >> "$D" <<'EOF'
           CONFIG_KSU=y
+          CONFIG_KSU_MANUAL_HOOK=y
           CONFIG_KSU_SUSFS=y
+          # CONFIG_KSU_MANUAL_HOOK_AUTO_SETUID_HOOK is not set
+          CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK=y
+          CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK=y
+          CONFIG_KALLSYMS=y
+          CONFIG_KALLSYMS_ALL=y
           # CONFIG_KPROBES is not set
           EOF
-          tail -4 "$D"
+          tail -10 "$D"
 
       - name: Build kernel
         run: |
