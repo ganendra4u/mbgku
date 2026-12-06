@@ -415,4 +415,187 @@ jobs:
                    decl=H + 'extern __attribute__((cold)) int ksu_handle_sys_read(unsigned int fd,\n\t\t\t\tchar __user **buf_ptr, size_t *count_ptr);\n#endif\n\n')
 
               # --- input (volume key safe mode) ---
-              h
+              hook('drivers/input/input.c', r'^static void input_handle_event\(',
+                   'int disposition = input_get_disposition(dev, type, code, &value);',
+                   H + '\tksu_handle_input_handle_event(&type, &code, &value);\n#endif\n',
+                   decl=H + 'extern int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value);\n#endif\n\n',
+                   after=True)
+          PY
+
+      - name: Verifikasi hook terpasang
+        run: |
+          cd kernel
+          echo "=== Hook yang terpasang (tanpa extern) ==="
+          grep -rn "ksu_handle_" fs/stat.c fs/exec.c fs/open.c fs/read_write.c kernel/reboot.c kernel/sys.c drivers/input/input.c \
+            | grep -v extern || true
+
+          chk() {  # file simbol: harus ada pemanggilan (bukan hanya extern)
+            if ! grep -v extern "$1" | grep -q "$2("; then
+              echo "HILANG: $2 di $1"; MISSING=1
+            fi
+          }
+          nochk() {  # file regex: simbol lama yang dilarang checker inline
+            if grep -qE "$2" "$1"; then
+              echo "DILARANG ada: $2 di $1"; MISSING=1
+            fi
+          }
+          MISSING=0
+          if [ "$HOOK_MODE" = "manual" ]; then
+            chk fs/stat.c ksu_handle_stat
+            chk fs/stat.c ksu_handle_newfstat_ret
+            chk fs/stat.c ksu_handle_fstat64_ret
+            chk fs/exec.c ksu_handle_execveat
+            chk fs/open.c ksu_handle_faccessat
+            chk kernel/reboot.c ksu_handle_sys_reboot
+          else
+            # 7 hook wajib inline_hook_check.mk BakaSU
+            chk fs/read_write.c ksu_handle_sys_read
+            chk fs/stat.c ksu_handle_stat
+            chk fs/stat.c ksu_handle_vfs_fstat
+            chk fs/exec.c ksu_handle_execveat
+            chk fs/open.c ksu_handle_faccessat
+            chk kernel/reboot.c ksu_handle_sys_reboot
+            chk kernel/sys.c ksu_handle_setresuid
+            chk drivers/input/input.c ksu_handle_input_handle_event
+            # simbol hook lama yang dilarang di mode inline
+            nochk fs/read_write.c 'ksu_vfs_read_hook|ksu_init_rc_hook'
+            nochk fs/stat.c 'ksu_init_rc_hook|ksu_handle_newfstat_ret|ksu_handle_fstat64_ret'
+            nochk fs/exec.c 'ksu_execveat_hook'
+            nochk drivers/input/input.c 'ksu_input_hook'
+            nochk security/selinux/hooks.c 'is_ksu_transition'
+          fi
+          [ "$MISSING" = "0" ] || exit 1
+          echo "Semua hook untuk mode '$HOOK_MODE' lengkap."
+
+      # ================================================================ 5. Build
+      - name: Atur defconfig
+        run: |
+          cd kernel
+          D="arch/arm64/configs/${DEFCONFIG}"
+          sed -i -e '/CONFIG_KSU/d' -e '/CONFIG_KPROBES/d' -e '/CONFIG_KALLSYMS_ALL/d' "$D"
+          {
+            echo "CONFIG_KSU=y"
+            if [ "$HOOK_MODE" = "manual" ]; then
+              echo "CONFIG_KSU_MANUAL_HOOK=y"
+              echo "CONFIG_KSU_MANUAL_HOOK_AUTO_SETUID_HOOK=y"
+              echo "CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK=y"
+              echo "CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK=y"
+            else
+              # KSU_SUSFS satu pilihan (choice) dengan MANUAL_HOOK dan butuh FUSE_FS
+              echo "CONFIG_KSU_SUSFS=y"
+              echo "CONFIG_FUSE_FS=y"
+            fi
+            echo "CONFIG_KALLSYMS=y"
+            echo "CONFIG_KALLSYMS_ALL=y"
+            echo "# CONFIG_KPROBES is not set"
+          } >> "$D"
+          tail -12 "$D"
+
+      - name: Build kernel
+        run: |
+          cd kernel
+          make $MK "${DEFCONFIG}"
+          if [ -n "$EXTRA_CONFIG" ]; then
+            FR=""
+            for f in $EXTRA_CONFIG; do FR="$FR arch/arm64/configs/$f"; done
+            scripts/kconfig/merge_config.sh -m -O out out/.config $FR
+            make $MK olddefconfig
+          fi
+          grep -E "CONFIG_KSU|KALLSYMS_ALL|CONFIG_KPROBES|CONFIG_FUSE_FS" out/.config || true
+          if [ "$HOOK_MODE" != "manual" ] && ! grep -q '^CONFIG_KSU_SUSFS=y' out/.config; then
+            echo "CONFIG_KSU_SUSFS tidak aktif di .config (dependensi tidak terpenuhi?). Lihat Kconfig di step 'Info KernelSU'."
+            exit 1
+          fi
+          # headers_install harus serial (kalau paralel bisa bentrok)
+          make $MK KCFLAGS="$KF" headers_install 2>&1 | tail -3
+
+          # -k: lanjut walau ada dtbo gagal supaya kelihatan semua error sekaligus
+          set +e
+          make -k -j"$(nproc)" $MK KCFLAGS="$KF" 2>&1 | tee ../build.log
+          RC=${PIPESTATUS[0]}
+          set -e
+          [ "$RC" = "0" ] && exit 0
+
+          B=out/arch/arm64/boot
+          if [ ! -f "$B/Image.gz" ]; then
+            echo "Build gagal sebelum Image.gz terbentuk (bukan sekadar dtbo)."
+            exit 1
+          fi
+          # error selain urusan DTS/DTBO = gagal beneran
+          OTHER=$(grep -E '\*\*\*' ../build.log | grep -viE 'dtb|dts|sub-make' || true)
+          if [ -n "$OTHER" ]; then
+            echo "Ada error non-DTS:"; echo "$OTHER"
+            exit 1
+          fi
+          echo "::warning::Image.gz jadi, tapi ada dtb/dtbo yang gagal dikompilasi (lihat log step ini). Output dirakit manual."
+
+      - name: Ringkasan error build
+        if: failure()
+        run: |
+          if [ ! -f build.log ]; then
+            echo "build.log belum ada: gagal terjadi sebelum step Build kernel (lihat step yang merah di atas)."
+            exit 0
+          fi
+          echo "=== Baris error/penting dari build.log ==="
+          grep -nE "error:|Error [0-9]|\*\*\*|^-- |undefined|fatal|You should" build.log \
+            | grep -v "Waiting for unfinished" | head -60 || true
+          echo "=== 30 baris sebelum error pertama ==="
+          N=$(grep -nE "\*\*\*|error:" build.log | head -1 | cut -d: -f1 || true)
+          if [ -n "$N" ]; then sed -n "$((N>30?N-30:1)),${N}p" build.log; fi
+          exit 0
+
+      - name: Diagnostik DTC (dtb/dtbo gagal)
+        if: always()
+        run: |
+          [ -f build.log ] || exit 0
+          grep -qE "^Error: .*\.dtsi?:[0-9]+" build.log || exit 0
+          echo "=== Error DTC ==="
+          grep -E "^Error: .*\.dtsi?:[0-9]+|^FATAL ERROR|Makefile.dtbo" build.log | sort -u | head -20
+          cd kernel
+          grep -E "^Error: .*\.dtsi?:[0-9]+" ../build.log | sort -u | head -3 | while IFS= read -r L; do
+            F=$(echo "$L" | sed -E 's/^Error: ([^:]+):([0-9]+).*/\1/')
+            N=$(echo "$L" | sed -E 's/^Error: ([^:]+):([0-9]+).*/\2/')
+            echo "=== $F (sekitar baris $N) ==="
+            ( cd out && sed -n "$((N>12?N-12:1)),$((N+4))p" "$F" | cat -A | sed 's/\$$//' ) || true
+            echo "=== file yang meng-include $(basename "$F") ==="
+            grep -rn "$(basename "$F")" arch/arm64/boot/dts --include=*.dts --include=*.dtsi | head -10 || true
+          done
+          exit 0
+
+      # ================================================================ 6. Output
+      - name: Kumpulkan output
+        id: out
+        run: |
+          cd kernel
+          B=out/arch/arm64/boot
+          ls -lh "$B"
+          strings "$B/Image" | grep "Linux version" | head -1
+          grep -E "CONFIG_KSU" out/.config
+          mkdir -p ../output
+          if [ -f "$B/Image.gz-dtb" ]; then
+            cp "$B/Image.gz-dtb" ../output/
+          else
+            echo "Image.gz-dtb tidak terbentuk, dirakit manual dari Image.gz + semua .dtb yang jadi."
+            DTBS=$(find "$B/dts" -name '*.dtb' | sort)
+            [ -n "$DTBS" ] || { echo "Tidak ada .dtb sama sekali"; exit 1; }
+            cat "$B/Image.gz" $DTBS > ../output/Image.gz-dtb
+            cp "$B/Image.gz" ../output/
+          fi
+          find "$B/dts" -name '*.dtbo' -exec cp {} ../output/ \;
+          echo "sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          ls -lh ../output
+
+      - name: Upload hasil build
+        uses: actions/upload-artifact@v4
+        with:
+          name: jhTeam-Kernel-sm6125-${{ steps.out.outputs.sha }}
+          path: output/*
+
+      - name: Upload build log (kalau gagal)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+
