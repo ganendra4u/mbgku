@@ -37,7 +37,18 @@ df -h .
 free -h
 
 source build/envsetup.sh
-lunch twrp_S685LN-eng 2>&1 | tee "$ARTIFACT_DIR/lunch.log"
+# lunch exports the selected product; a pipeline would discard those exports
+# in a subshell and make the next command build the default aosp_arm product.
+if lunch twrp_S685LN-eng > "$ARTIFACT_DIR/lunch.log" 2>&1; then
+    cat "$ARTIFACT_DIR/lunch.log"
+else
+    cat "$ARTIFACT_DIR/lunch.log"
+    exit 1
+fi
+if [ "$TARGET_PRODUCT" != twrp_S685LN ] || [ "$TARGET_BUILD_VARIANT" != eng ]; then
+    echo "Unexpected build selection: $TARGET_PRODUCT-$TARGET_BUILD_VARIANT" >&2
+    exit 1
+fi
 m vendorbootimage -j4 2>&1 | tee "$ARTIFACT_DIR/build.log"
 
 image="$BUILD_ROOT/out/target/product/S685LN/vendor_boot.img"

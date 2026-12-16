@@ -104,6 +104,8 @@ jobs:
             /home/runner/twrp-artifacts/*.log
             /home/runner/twrp-artifacts/source-revisions.txt
             /home/runner/twrp-artifacts/manifest.xml
+            /home/runner/twrp/out/soong/soong.variables
+            /home/runner/twrp/out/soong/soong.environment.used
             /home/runner/twrp/out/soong/*.log
             /home/runner/twrp/out/soong/build.ninja.d
           if-no-files-found: warn
